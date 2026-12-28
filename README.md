@@ -535,6 +535,21 @@ CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, 
 - **Per-combination results:** one row per parameter combination with both origins' fixed/runs, paired outcome counts and the more frequent fixer.
 - Error counts and the number of combinations in which toxin-first, antitoxin-first or both origins fixed at least once.
 
+#### Interpreting the McNemar p-value
+
+The McNemar p-value tests whether toxin-first and antitoxin-first differ in how often they reach fixation when paired on the same parameter combination and seed. Each paired trial falls into one of four outcomes:
+
+| Toxin-first | Antitoxin-first | Outcome counted |
+| --- | --- | --- |
+| Fixed | Fixed | Concordant — ignored |
+| Not fixed | Not fixed | Concordant — ignored |
+| Fixed | Not fixed | Discordant, `b` (toxin-first only) |
+| Not fixed | Fixed | Discordant, `c` (antitoxin-first only) |
+
+Only discordant pairs carry information about the difference between origins. Under the null hypothesis that both origins have the same fixation probability, a discordant pair should favor either direction with probability 0.5, so `b` follows `Binomial(b + c, 0.5)`. `_mcnemar_exact_p` computes the exact two-sided p-value by summing the probabilities of all splits at least as extreme as the observed `b`/`c` split; when `b + c = 0` there is no evidence of a difference and it returns `1.0`.
+
+For example, the broad sweep's paired outcomes `b = 27` and `c = 47` give an exact two-sided p-value of 0.0265: under the null hypothesis of no origin difference, a 27–47 or more extreme split would occur only about 2.65% of the time. Combined with the direction of the counts (`c > b`), this is evidence that antitoxin-first had a higher paired fixation rate. A p-value near 1 is consistent with no difference. The p-value measures evidence against the null hypothesis, not the size of the effect, and the per-parameter breakdown p-values are not corrected for multiple comparisons.
+
 ## JSON and trend output
 
 Each run writes `experiment_<timestamp>_<index>.json` (unless `--no-save`) containing:
@@ -568,6 +583,6 @@ The implementation, equations and paper/note references are documented in the mo
 
 4. Implement the toxin-first and antitoxin-first hypotheses described in “The coevolution of toxin and antitoxin genes drives the dynamics of bacterial addiction complexes and intragenomic conflict” by Rankin *et al.*, then run a series of simulations allowing for both with a range of different parameters to determine which hypothesis is the more likely of the two (i.e., which origin more reliably causes the parasite to reach fixation in a population). *(Implemented in [`simbiosis.py`](./simbiosis.py): solo-origin phases, partner recruitment, paired seeded studies, `--ta-origin`, `--ta-origin-effect`, `--ta-recruit-rate` and the default `ta-origin` preset. The 864-run broad sweep found antitoxin-first fixed in 97/432 runs vs 77/432 for toxin-first, with paired wins 47–27 (McNemar p = 0.027), driven mainly by rare introductions; the default 12-run 1600-day study is a 5–5 tie. See “Broad parameter sweep” above for the full breakdown and caveats.)*
 
-5. Update `ta_origin_sweep.py` to run each combination of parameters multiple times.
+5. Update `ta_origin_sweep.py` to run each combination of parameters multiple times. *(Implemented in [`ta_origin_sweep.py`](./ta_origin_sweep.py): each parameter combination runs over multiple paired trials via `--seeds` (alias `--repeats`), and every sweep job passes `REPEATS_PER_JOB = 3` repeats to `simbiosis.py`; CLI logging reports both job and simulation counts.)*
 
-6. Update `ta_origin_sweep.py` to summarize meaningful results in a separate output file for easy interpretation.
+6. Update `ta_origin_sweep.py` to summarize meaningful results in a separate output file for easy interpretation. *(Implemented in [`ta_origin_sweep.py`](./ta_origin_sweep.py): `summarize_sweep_rows`, `format_sweep_summary` and `write_sweep_summary` write `<output stem>_summary.md` by default (override with `--summary`) containing per-origin fixation rates with 95% Wilson intervals, paired outcomes, exact McNemar p-values, per-parameter breakdowns, per-combination results and error/combination highlights.)*
