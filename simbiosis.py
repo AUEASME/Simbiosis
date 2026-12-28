@@ -4914,16 +4914,70 @@ def _origin_run_record(
     }
 
 
+def _wilson_interval(
+    successes: int,
+    trials: int,
+    z: float = 1.959963984540054,
+) -> tuple[float | None, float | None]:
+    """Return the Wilson score interval for a binomial proportion.
+
+    ``z`` defaults to the 97.5th normal quantile, giving a 95% interval.
+    Returns ``(None, None)`` when ``trials`` is zero.
+    """
+    if trials <= 0:
+        return (None, None)
+    proportion = successes / trials
+    denominator = 1.0 + z * z / trials
+    center = (proportion + z * z / (2.0 * trials)) / denominator
+    half_width = (
+        z
+        * math.sqrt(
+            (proportion * (1.0 - proportion) + z * z / (4.0 * trials))
+            / trials
+        )
+        / denominator
+    )
+    return (max(0.0, center - half_width), min(1.0, center + half_width))
+
+
+def _mcnemar_exact_p(
+    toxin_first_only: int,
+    antitoxin_first_only: int,
+) -> float:
+    """Two-sided exact McNemar p-value for paired binary outcomes.
+
+    Under the null hypothesis the discordant pairs split equally between the
+    two directions, so ``b`` and ``c`` are Binomial(b + c, 0.5).  The exact
+    two-sided p-value sums the probabilities of all outcomes at least as
+    extreme as the observed split.
+    """
+    b = max(0, int(toxin_first_only))
+    c = max(0, int(antitoxin_first_only))
+    discordant = b + c
+    if discordant == 0:
+        return 1.0
+    tail = sum(math.comb(discordant, k) for k in range(0, min(b, c) + 1))
+    return min(1.0, 2.0 * tail / (2 ** discordant))
+
+
 def _summarize_origin_records(records: list[dict[str, object]]) -> dict:
-    """Aggregate paired origin runs and pick the more frequent fixer."""
+    """Aggregate paired origin runs, effect sizes and paired comparisons."""
     hypotheses = ("toxin-first", "antitoxin-first")
     by_hypothesis: dict[str, dict[str, object]] = {}
     for hypothesis in hypotheses:
         rows = [row for row in records if row["hypothesis"] == hypothesis]
         fixed_rows = [row for row in rows if row["fixed"]]
+        rate = len(fixed_rows) / len(rows) if rows else None
+        interval = _wilson_interval(len(fixed_rows), len(rows))
         by_hypothesis[hypothesis] = {
             "runs": len(rows),
             "fixed": len(fixed_rows),
+            "fixationRate": rate,
+            "fixationRateCI95": (
+                [interval[0], interval[1]]
+                if interval[0] is not None and interval[1] is not None
+                else None
+            ),
             "exactFixation": sum(1 for row in rows if row["exactFixation"]),
             "nearFixation": sum(1 for row in rows if row["nearFixation"]),
             "eradicated": sum(
@@ -4950,11 +5004,17 @@ def _summarize_origin_records(records: list[dict[str, object]]) -> dict:
             ),
         }
 
-    # Pair rows by the common seed and benefit level.  A pair where only one
-    # hypothesis fixed is stronger evidence than comparing marginal rates.
-    pairs: dict[tuple[float, int | None], dict[str, bool]] = {}
+    # Pair rows by their matched-trial id when available, otherwise by the
+    # common benefit level and seed.  A pair where only one hypothesis fixed
+    # is stronger evidence than comparing marginal rates.
+    pairs: dict[tuple[object, ...], dict[str, bool]] = {}
     for row in records:
-        key = (row["effect"], row["seed"])
+        pair_id = row.get("pairId")
+        key = (
+            (pair_id, row["seed"])
+            if pair_id is not None
+            else (row["effect"], row["seed"])
+        )
         pairs.setdefault(key, {})[str(row["hypothesis"])] = bool(row["fixed"])
     paired_wins = {
         "toxinFirstOnly": sum(
@@ -4992,6 +5052,11 @@ def _summarize_origin_records(records: list[dict[str, object]]) -> dict:
     return {
         "hypotheses": by_hypothesis,
         "paired": paired_wins,
+        "pairedTrials": len(pairs),
+        "mcnemarExactP": _mcnemar_exact_p(
+            paired_wins["toxinFirstOnly"],
+            paired_wins["antitoxinFirstOnly"],
+        ),
         "winner": winner,
     }
 

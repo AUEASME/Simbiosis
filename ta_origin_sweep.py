@@ -1,9 +1,11 @@
 """Parallel paired sweep for the Simbiosis toxin-first/antitoxin-first study.
 
 The driver runs ``simbiosis.py`` once per hypothesis and parameter combination,
-using the same seed for both origins in each paired trial.  Its CSV output has
-one row per simulation, matching the format used for the broad sweep reported
-in README.md.
+repeating every combination over multiple paired seeds (paired trials) with the
+same seed for both origins in each trial, and passing ``REPEATS_PER_JOB``
+repeats to each simbiosis job.  Its CSV output has one row per sweep job,
+matching the format used for the broad sweep reported in README.md; a separate
+Markdown summary reports overall, per-parameter and per-combination results.
 """
 from __future__ import annotations
 
@@ -21,7 +23,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = "ta_origin_sweep_results.csv"
+REPEATS_PER_JOB = 3
 sys.path.insert(0, str(ROOT))
+
+import simbiosis  # noqa: E402
 
 # Default broad sweep: 4 benefits x 3 costs x 3 recruitment rates x
 # 3 migration rates x 2 initial prevalences = 216 combinations.
@@ -54,6 +59,13 @@ CSV_FIELDS = (
     "complete_final_frequency",
     "seconds",
     "error",
+)
+PARAMETER_DIMENSIONS = (
+    ("benefit", "Benefit"),
+    ("cost", "Cost"),
+    ("recruit_rate", "Recruitment rate"),
+    ("migration", "Migration rate"),
+    ("p0", "Initial prevalence"),
 )
 
 
@@ -126,7 +138,7 @@ def run_job(job: tuple) -> dict:
         "--infected-males", str(p0),
         "--infected-females", str(p0),
         "--days", str(days),
-        "--repeats", "1",
+        "--repeats", str(REPEATS_PER_JOB),
         "--seed", str(seed),
         "--display", "never",
         "--no-save",
@@ -203,13 +215,343 @@ def run_job(job: tuple) -> dict:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def _as_flag(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y"}
+    return bool(value)
+
+
+def _as_float(value: object, default: float | None = None) -> float | None:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int(value: object, default: int | None = None) -> int | None:
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _row_to_origin_record(row: dict) -> dict:
+    """Convert one sweep CSV/dictionary row to an origin-summary record."""
+    combo_id = _as_int(row.get("combo_id"))
+    seed = row.get("seed")
+    fixed = _as_flag(row.get("fixed"))
+    fixation_day = _as_float(row.get("mean_fixation_day"))
+    if fixation_day is None and fixed:
+        fixation_day = _as_float(row.get("sim_day"))
+    final_prevalence = _as_float(row.get("final_prevalence"))
+    complete_frequency = _as_float(row.get("complete_final_frequency"))
+    return {
+        "hypothesis": row.get("hypothesis"),
+        "effect": _as_float(row.get("benefit"), 0.0),
+        "seed": seed,
+        "pairId": f"{combo_id}:{seed}",
+        "fixed": fixed,
+        "exactFixation": _as_flag(row.get("exact_fixation")),
+        "nearFixation": _as_flag(row.get("near_fixation")),
+        "stopReason": row.get("stop_reason") or "",
+        "fixationDay": fixation_day,
+        "finalPrevalence": 0.0 if final_prevalence is None else final_prevalence,
+        "recruited": _as_flag(row.get("recruited")),
+        "recruitmentDay": None,
+        "completeFinalFrequency": (
+            0.0 if complete_frequency is None else complete_frequency
+        ),
+    }
+
+
+def _summarize_rows(rows: list[dict]) -> dict:
+    return simbiosis._summarize_origin_records(
+        [_row_to_origin_record(row) for row in rows]
+    )
+
+
+def _unique_parameter_values(rows: list[dict], key: str) -> list[float]:
+    values: set[float] = set()
+    for row in rows:
+        value = _as_float(row.get(key))
+        if value is not None:
+            values.add(value)
+    return sorted(values)
+
+
+def summarize_sweep_rows(rows: list[dict]) -> dict:
+    """Aggregate sweep rows into overall, per-parameter and per-combo results."""
+    valid = [row for row in rows if not row.get("error")]
+    errors = len(rows) - len(valid)
+    overall = _summarize_rows(valid)
+
+    by_parameter: dict[str, list[dict]] = {}
+    for key, _ in PARAMETER_DIMENSIONS:
+        entries = []
+        for value in _unique_parameter_values(valid, key):
+            subset = [
+                row
+                for row in valid
+                if _as_float(row.get(key)) == value
+            ]
+            entries.append({"value": value, "summary": _summarize_rows(subset)})
+        by_parameter[key] = entries
+
+    combo_ids = sorted(
+        {
+            combo_id
+            for combo_id in (_as_int(row.get("combo_id")) for row in valid)
+            if combo_id is not None
+        }
+    )
+    combination_summaries: list[dict] = []
+    for combo_id in combo_ids:
+        subset = [
+            row
+            for row in valid
+            if _as_int(row.get("combo_id")) == combo_id
+        ]
+        first = subset[0]
+        combination_summaries.append(
+            {
+                "comboId": combo_id,
+                "benefit": _as_float(first.get("benefit")),
+                "cost": _as_float(first.get("cost")),
+                "recruit_rate": _as_float(first.get("recruit_rate")),
+                "migration": _as_float(first.get("migration")),
+                "p0": _as_float(first.get("p0")),
+                "summary": _summarize_rows(subset),
+            }
+        )
+
+    return {
+        "simulations": len(rows),
+        "validSimulations": len(valid),
+        "errors": errors,
+        "combinationCount": len(combination_summaries),
+        "pairedTrials": overall["pairedTrials"],
+        "overall": overall,
+        "byParameter": by_parameter,
+        "combinationSummaries": combination_summaries,
+        "combinationsWithToxinFixation": sum(
+            1
+            for entry in combination_summaries
+            if entry["summary"]["hypotheses"]["toxin-first"]["fixed"] > 0
+        ),
+        "combinationsWithAntitoxinFixation": sum(
+            1
+            for entry in combination_summaries
+            if entry["summary"]["hypotheses"]["antitoxin-first"]["fixed"] > 0
+        ),
+        "combinationsWithBothFixation": sum(
+            1
+            for entry in combination_summaries
+            if entry["summary"]["hypotheses"]["toxin-first"]["fixed"] > 0
+            and entry["summary"]["hypotheses"]["antitoxin-first"]["fixed"] > 0
+        ),
+    }
+
+
+def _fmt_value(value: float | None, digits: int = 3) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def _fmt_param(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:g}"
+
+
+def _fmt_rate(stats: dict) -> str:
+    rate = stats.get("fixationRate")
+    if rate is None:
+        return "n/a"
+    interval = stats.get("fixationRateCI95")
+    if interval and interval[0] is not None and interval[1] is not None:
+        return (
+            f"{100.0 * rate:.1f}% "
+            f"({100.0 * interval[0]:.1f}-{100.0 * interval[1]:.1f}%)"
+        )
+    return f"{100.0 * rate:.1f}%"
+
+
+def _fmt_p(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4g}"
+
+
+def _fmt_fixed_fraction(stats: dict) -> str:
+    return f"{stats['fixed']}/{stats['runs']}"
+
+
+def format_sweep_summary(summary: dict) -> str:
+    """Render a sweep summary dictionary as an easy-to-read Markdown report."""
+    overall = summary["overall"]
+    lines = [
+        "# Simbiosis toxin-first vs antitoxin-first sweep summary",
+        "",
+        f"- Simulations: {summary['validSimulations']}/{summary['simulations']} valid "
+        f"({summary['errors']} errors)",
+        f"- Parameter combinations: {summary['combinationCount']}",
+        f"- Paired trials: {summary['pairedTrials']}",
+        f"- Overall winner: {overall['winner']}",
+        f"- Exact McNemar p-value: {_fmt_p(overall.get('mcnemarExactP'))}",
+        f"- Combinations with toxin-first fixation: "
+        f"{summary['combinationsWithToxinFixation']}",
+        f"- Combinations with antitoxin-first fixation: "
+        f"{summary['combinationsWithAntitoxinFixation']}",
+        f"- Combinations with both origins fixing: "
+        f"{summary['combinationsWithBothFixation']}",
+        "",
+        "## Overall results",
+        "",
+        "| Origin | Runs | Fixed | Fixation rate (95% Wilson CI) | Exact | Near | "
+        "Eradicated | Day limit | Recruited | Mean fixation day | "
+        "Mean final prevalence | Mean complete frequency |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, name in (
+        ("toxin-first", "Toxin-first"),
+        ("antitoxin-first", "Antitoxin-first"),
+    ):
+        stats = overall["hypotheses"][key]
+        lines.append(
+            f"| {name} | {stats['runs']} | {stats['fixed']} | "
+            f"{_fmt_rate(stats)} | {stats['exactFixation']} | "
+            f"{stats['nearFixation']} | {stats['eradicated']} | "
+            f"{stats['dayLimit']} | {stats['recruited']} | "
+            f"{_fmt_value(stats['meanFixationDay'], 1)} | "
+            f"{_fmt_value(stats['meanFinalPrevalence'])} | "
+            f"{_fmt_value(stats['meanCompleteFinalFrequency'])} |"
+        )
+
+    paired = overall["paired"]
+    lines.extend(
+        [
+            "",
+            "## Paired outcomes",
+            "",
+            "| Outcome | Pairs |",
+            "| --- | ---: |",
+            f"| Toxin-first only | {paired['toxinFirstOnly']} |",
+            f"| Antitoxin-first only | {paired['antitoxinFirstOnly']} |",
+            f"| Both fixed | {paired['bothFixed']} |",
+            f"| Neither fixed | {paired['neitherFixed']} |",
+        ]
+    )
+
+    for key, label in PARAMETER_DIMENSIONS:
+        entries = summary["byParameter"].get(key, [])
+        if not entries:
+            continue
+        lines.extend(
+            [
+                "",
+                f"## By {label.lower()}",
+                "",
+                "| Value | Toxin fixed/runs | Toxin rate | "
+                "Antitoxin fixed/runs | Antitoxin rate | Toxin-only | "
+                "Antitoxin-only | Both | Neither | McNemar p |",
+                "| ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for entry in entries:
+            sub = entry["summary"]
+            toxin = sub["hypotheses"]["toxin-first"]
+            antitoxin = sub["hypotheses"]["antitoxin-first"]
+            sub_paired = sub["paired"]
+            lines.append(
+                f"| {_fmt_param(entry['value'])} | "
+                f"{_fmt_fixed_fraction(toxin)} | {_fmt_rate(toxin)} | "
+                f"{_fmt_fixed_fraction(antitoxin)} | {_fmt_rate(antitoxin)} | "
+                f"{sub_paired['toxinFirstOnly']} | "
+                f"{sub_paired['antitoxinFirstOnly']} | "
+                f"{sub_paired['bothFixed']} | "
+                f"{sub_paired['neitherFixed']} | "
+                f"{_fmt_p(sub.get('mcnemarExactP'))} |"
+            )
+
+    combinations = summary.get("combinationSummaries", [])
+    if combinations:
+        lines.extend(
+            [
+                "",
+                "## Per-combination results",
+                "",
+                "| Combo | Benefit | Cost | Recruit | Migration | p0 | "
+                "Toxin fixed/runs | Antitoxin fixed/runs | Toxin-only | "
+                "Antitoxin-only | Both | Neither | Winner |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+                "---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for entry in combinations:
+            sub = entry["summary"]
+            toxin = sub["hypotheses"]["toxin-first"]
+            antitoxin = sub["hypotheses"]["antitoxin-first"]
+            sub_paired = sub["paired"]
+            lines.append(
+                f"| {entry['comboId']} | {_fmt_param(entry['benefit'])} | "
+                f"{_fmt_param(entry['cost'])} | "
+                f"{_fmt_param(entry['recruit_rate'])} | "
+                f"{_fmt_param(entry['migration'])} | "
+                f"{_fmt_param(entry['p0'])} | "
+                f"{_fmt_fixed_fraction(toxin)} | "
+                f"{_fmt_fixed_fraction(antitoxin)} | "
+                f"{sub_paired['toxinFirstOnly']} | "
+                f"{sub_paired['antitoxinFirstOnly']} | "
+                f"{sub_paired['bothFixed']} | "
+                f"{sub_paired['neitherFixed']} | {sub['winner']} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def write_sweep_summary(summary: dict, path: str | Path) -> Path:
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(format_sweep_summary(summary), encoding="utf-8")
+    return out_path
+
+
+def _default_summary_path(output_path: Path) -> Path:
+    return output_path.with_name(f"{output_path.stem}_summary.md")
+
+
+def format_run_plan(
+    job_count: int,
+    combinations: int,
+    paired_trials: int,
+    repeats_per_job: int,
+    workers: int,
+) -> str:
+    total_simulations = job_count * repeats_per_job
+    combo_word = "combination" if combinations == 1 else "combinations"
+    trial_word = "trial" if paired_trials == 1 else "trials"
+    origin_word = "origin" if len(HYPOTHESES) == 1 else "origins"
+    repeat_word = "repeat" if repeats_per_job == 1 else "repeats"
+    job_word = "job" if job_count == 1 else "jobs"
+    worker_word = "worker" if workers == 1 else "workers"
+    return (
+        f"Running {total_simulations} simulations "
+        f"({combinations} parameter {combo_word} x {paired_trials} paired "
+        f"{trial_word} per combination x {len(HYPOTHESES)} {origin_word} x "
+        f"{repeats_per_job} {repeat_word} per job = {job_count} {job_word}) "
+        f"on {workers} {worker_word}."
+    )
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Run a paired toxin-first/antitoxin-first parameter sweep in "
-            "parallel and write one CSV row per simulation. Default grid: "
-            "216 combinations x 2 paired seeds x 2 origins = 864 runs at "
-            "1600 days."
+            "parallel, write one CSV row per sweep job, and write a separate "
+            "Markdown summary. Each parameter combination is run for "
+            "multiple paired seeds/trials, and each job is passed to "
+            f"simbiosis.py with --repeats {REPEATS_PER_JOB}. Default grid: "
+            "216 combinations x 2 paired trials x 2 origins x "
+            f"{REPEATS_PER_JOB} repeats per job = 2592 simulations (864 jobs) "
+            "at 1600 days."
         )
     )
     parser.add_argument(
@@ -220,9 +562,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--seeds",
+        "--repeats",
+        dest="seeds",
         type=int,
         default=2,
-        help="Paired seeds per parameter combination (default: 2).",
+        help=(
+            "Number of paired trials (different seeds) per parameter "
+            "combination; --repeats is an alias (default: 2)."
+        ),
     )
     parser.add_argument(
         "--days",
@@ -241,7 +588,26 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_OUTPUT,
         help=f"CSV output path (default: {DEFAULT_OUTPUT}).",
     )
+    parser.add_argument(
+        "--summary",
+        default=None,
+        help=(
+            "Markdown summary output path (default: "
+            "<output stem>_summary.md beside the CSV)."
+        ),
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_argument_parser()
     args = parser.parse_args(argv)
+    if args.seeds < 1:
+        parser.error("--seeds/--repeats must be at least 1.")
+    if args.days < 0:
+        parser.error("--days must not be negative.")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1.")
 
     def floats(text, default):
         if text is None:
@@ -261,9 +627,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.limit:
         jobs = jobs[: args.limit]
+    combinations = len({job[0] for job in jobs})
+    total_jobs = len(jobs)
+    total_simulations = total_jobs * REPEATS_PER_JOB
     print(
-        f"Running {len(jobs)} simulations ({len(jobs) // 2} paired trials) "
-        f"on {args.workers} workers.",
+        format_run_plan(
+            total_jobs,
+            combinations,
+            args.seeds,
+            REPEATS_PER_JOB,
+            args.workers,
+        ),
         flush=True,
     )
     rows = []
@@ -277,9 +651,12 @@ def main(argv: list[str] | None = None) -> int:
             if len(rows) % 40 == 0 or len(rows) == len(jobs):
                 elapsed = time.perf_counter() - started
                 rate = len(rows) / elapsed if elapsed else 0
-                eta = (len(jobs) - len(rows)) / rate if rate else 0
+                eta = (total_jobs - len(rows)) / rate if rate else 0
+                completed_simulations = len(rows) * REPEATS_PER_JOB
                 print(
-                    f"{len(rows)}/{len(jobs)} done, {elapsed:.1f}s elapsed, "
+                    f"{len(rows)}/{total_jobs} jobs "
+                    f"({completed_simulations}/{total_simulations} "
+                    f"simulations) done, {elapsed:.1f}s elapsed, "
                     f"ETA {eta:.0f}s",
                     flush=True,
                 )
@@ -299,7 +676,20 @@ def main(argv: list[str] | None = None) -> int:
             writer.writerow(row)
     errors = sum(1 for row in rows if row.get("error"))
     print(
-        f"Wrote {out_path} ({len(rows)} rows, {errors} errors)",
+        f"Wrote {out_path} ({len(rows)} rows, "
+        f"{len(rows) * REPEATS_PER_JOB} simulations, {errors} errors)",
+        flush=True,
+    )
+    summary = summarize_sweep_rows(rows)
+    summary_path = (
+        Path(args.summary)
+        if args.summary
+        else _default_summary_path(out_path)
+    )
+    write_sweep_summary(summary, summary_path)
+    print(
+        f"Wrote {summary_path} (winner: {summary['overall']['winner']}, "
+        f"McNemar p={_fmt_p(summary['overall'].get('mcnemarExactP'))})",
         flush=True,
     )
     return 0 if errors == 0 else 1

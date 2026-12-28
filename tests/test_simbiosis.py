@@ -1887,6 +1887,174 @@ def test_ta_origin_sweep_run_job_returns_csv_record():
     assert set(row) >= set(ta_origin_sweep.CSV_FIELDS) - {"rc"}
 
 
+def test_origin_summary_reports_wilson_ci_and_mcnemar_p_value():
+    low, high = simbiosis._wilson_interval(0, 2)
+    assert low == pytest.approx(0.0)
+    assert high == pytest.approx(0.6576, abs=0.002)
+    assert simbiosis._wilson_interval(0, 0) == (None, None)
+    assert simbiosis._mcnemar_exact_p(27, 47) == pytest.approx(
+        0.02651683, rel=1e-5
+    )
+    assert simbiosis._mcnemar_exact_p(0, 0) == 1.0
+
+    record = {
+        "hypothesis": "toxin-first",
+        "effect": 0.2,
+        "seed": 1,
+        "pairId": 1,
+        "fixed": True,
+        "exactFixation": False,
+        "nearFixation": True,
+        "stopReason": "near_fixation",
+        "fixationDay": 10,
+        "finalPrevalence": 0.9,
+        "recruited": True,
+        "recruitmentDay": 2,
+        "completeFinalFrequency": 0.8,
+    }
+    other = dict(record, hypothesis="antitoxin-first", pairId=1, fixed=False,
+                 stopReason="day_limit", fixationDay=None, finalPrevalence=0.3)
+    summary = simbiosis._summarize_origin_records([record, other])
+    stats = summary["hypotheses"]["toxin-first"]
+    assert stats["fixationRate"] == 1.0
+    assert stats["fixationRateCI95"][0] > 0.0
+    assert stats["fixationRateCI95"][1] == 1.0
+    assert summary["pairedTrials"] == 1
+    assert summary["mcnemarExactP"] == 1.0
+
+
+def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
+    captured: dict[str, list[str]] = {}
+
+    def fake_main(args):
+        captured["args"] = list(args)
+        print(
+            "[1/1] Finished (day_limit) on day 2; "
+            "final infection ratio: 0.5000; predicted threshold=n/a"
+        )
+        print("Toxin-first vs antitoxin-first origin summary")
+        print(
+            "Toxin-first          1      0      0     0          0"
+            "       n/a             0.500          0.000"
+        )
+        return 0
+
+    monkeypatch.setattr(simbiosis, "main", fake_main)
+    job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
+    row = ta_origin_sweep.run_job(job)
+    assert row["error"] == ""
+    args = captured["args"]
+    assert args[args.index("--repeats") + 1] == str(
+        ta_origin_sweep.REPEATS_PER_JOB
+    )
+
+
+def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
+    jobs = ta_origin_sweep.build_jobs(
+        seed_count=3,
+        days=10,
+        benefits=(0.2,),
+        costs=(0.0,),
+        recruits=(0.02,),
+        migrations=(1.0,),
+        prevalences=(0.25,),
+    )
+    assert len(jobs) == 6  # one combination x 3 paired trials x 2 origins
+    assert len({job[0] for job in jobs}) == 1
+    assert len({job[8] for job in jobs}) == 3  # distinct seed_index values
+    assert len({job[2] for job in jobs}) == 3  # distinct seeds
+    assert ta_origin_sweep.build_argument_parser().parse_args(
+        ["--repeats", "4"]
+    ).seeds == 4
+    plan = ta_origin_sweep.format_run_plan(
+        job_count=864,
+        combinations=216,
+        paired_trials=2,
+        repeats_per_job=3,
+        workers=16,
+    )
+    assert plan.startswith("Running 2592 simulations")
+    assert "2 paired trials per combination x 2 origins x 3 repeats per job" in plan
+    assert "= 864 jobs" in plan
+
+    def sweep_row(
+        combo_id,
+        hypothesis,
+        seed_index,
+        benefit,
+        fixed,
+        error="",
+    ):
+        return {
+            "combo_id": combo_id,
+            "hypothesis": hypothesis,
+            "seed": 1000 + combo_id * 10 + seed_index,
+            "seed_index": seed_index,
+            "benefit": benefit,
+            "cost": 0.0,
+            "recruit_rate": 0.02,
+            "migration": 1.0,
+            "p0": 0.25,
+            "rc": 0,
+            "stop_reason": "near_fixation" if fixed else "day_limit",
+            "sim_day": 100 if fixed else 50,
+            "final_prevalence": 0.99 if fixed else 0.4,
+            "fixed": int(fixed),
+            "exact_fixation": 0,
+            "near_fixation": int(fixed),
+            "recruited": 1,
+            "mean_fixation_day": 80.0 if fixed else None,
+            "mean_final_prevalence": 0.99 if fixed else 0.4,
+            "complete_final_frequency": 0.8 if fixed else 0.2,
+            "seconds": 0.1,
+            "error": error,
+        }
+
+    rows = [
+        sweep_row(0, "toxin-first", 0, 0.1, True),
+        sweep_row(0, "antitoxin-first", 0, 0.1, True),
+        sweep_row(0, "toxin-first", 1, 0.1, True),
+        sweep_row(0, "antitoxin-first", 1, 0.1, False),
+        sweep_row(1, "toxin-first", 0, 0.2, False),
+        sweep_row(1, "antitoxin-first", 0, 0.2, True),
+        sweep_row(1, "toxin-first", 1, 0.2, False),
+        sweep_row(1, "antitoxin-first", 1, 0.2, False),
+        sweep_row(1, "toxin-first", 2, 0.2, False, error="boom"),
+    ]
+    summary = ta_origin_sweep.summarize_sweep_rows(rows)
+    assert summary["simulations"] == 9
+    assert summary["validSimulations"] == 8
+    assert summary["errors"] == 1
+    assert summary["combinationCount"] == 2
+    assert summary["pairedTrials"] == 4
+    assert summary["overall"]["hypotheses"]["toxin-first"]["fixed"] == 2
+    assert summary["overall"]["hypotheses"]["antitoxin-first"]["fixed"] == 2
+    assert summary["overall"]["paired"] == {
+        "toxinFirstOnly": 1,
+        "antitoxinFirstOnly": 1,
+        "bothFixed": 1,
+        "neitherFixed": 1,
+    }
+    assert summary["combinationsWithBothFixation"] == 1
+    assert summary["combinationsWithToxinFixation"] == 1
+    assert summary["combinationsWithAntitoxinFixation"] == 2
+    benefit_values = [
+        entry["value"] for entry in summary["byParameter"]["benefit"]
+    ]
+    assert benefit_values == [0.1, 0.2]
+    assert summary["combinationSummaries"][0]["comboId"] == 0
+
+    path = ta_origin_sweep.write_sweep_summary(
+        summary, tmp_path / "summary.md"
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "## Overall results" in text
+    assert "Fixation rate (95% Wilson CI)" in text
+    assert "## By benefit" in text
+    assert "## Per-combination results" in text
+    assert "1/2" in text
+
+
 def test_cli_origin_study_runs_paired_hypotheses_and_prints_summary(tmp_path, capsys):
     rc = simbiosis.main(
         [
