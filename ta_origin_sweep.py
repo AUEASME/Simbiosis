@@ -35,6 +35,18 @@ COSTS = (0.0, 0.05, 0.10)
 RECRUIT_RATES = (0.005, 0.02, 0.05)
 MIGRATION_RATES = (0.15, 0.5, 1.0)
 PREVALENCES = (0.05, 0.25)
+# Optional CI-gene turnover axes (Martinez et al. 2020).  The singleton
+# defaults preserve the original 216-combination / 864-job broad sweep.
+CI_LOSS_RATES = (0.0,)
+ANTITOXIN_LOSS_RATES = (0.0,)
+LGT_RATES = (0.0,)
+RECOMBINATION_RATES = (0.0,)
+CI_MODELS = ("ta",)
+# CI-strength axes (Beckmann et al. 2021, PNAS 118:e2113271118): toxin
+# enzymatic activity (e.g. 1/2.4 for a V875L-like DUB hypomorph) and
+# per-locus hypomorph mutation rate.  Singleton defaults preserve the grid.
+TOXIN_ENZYMATIC_ACTIVITIES = (1.0,)
+HYPOMORPH_RATES = (0.0,)
 HYPOTHESES = ("toxin-first", "antitoxin-first")
 CSV_FIELDS = (
     "combo_id",
@@ -57,6 +69,14 @@ CSV_FIELDS = (
     "mean_fixation_day",
     "mean_final_prevalence",
     "complete_final_frequency",
+    "ci_loss_rate",
+    "antitoxin_loss_rate",
+    "lgt_rate",
+    "recombination_rate",
+    "ci_model",
+    "toxin_enzymatic_activity",
+    "hypomorph_rate",
+    "functional_ci_final_frequency",
     "seconds",
     "error",
 )
@@ -66,6 +86,13 @@ PARAMETER_DIMENSIONS = (
     ("recruit_rate", "Recruitment rate"),
     ("migration", "Migration rate"),
     ("p0", "Initial prevalence"),
+    ("ci_loss_rate", "CI loss rate"),
+    ("antitoxin_loss_rate", "Antitoxin loss rate"),
+    ("lgt_rate", "LGT rate"),
+    ("recombination_rate", "Recombination rate"),
+    ("ci_model", "CI model"),
+    ("toxin_enzymatic_activity", "Toxin enzymatic activity"),
+    ("hypomorph_rate", "Hypomorph rate"),
 )
 
 
@@ -77,17 +104,50 @@ def build_jobs(
     recruits: tuple[float, ...] = RECRUIT_RATES,
     migrations: tuple[float, ...] = MIGRATION_RATES,
     prevalences: tuple[float, ...] = PREVALENCES,
+    ci_loss_rates: tuple[float, ...] = CI_LOSS_RATES,
+    antitoxin_loss_rates: tuple[float, ...] = ANTITOXIN_LOSS_RATES,
+    lgt_rates: tuple[float, ...] = LGT_RATES,
+    recombination_rates: tuple[float, ...] = RECOMBINATION_RATES,
+    ci_models: tuple[str, ...] = CI_MODELS,
+    toxin_enzymatic_activities: tuple[float, ...] = TOXIN_ENZYMATIC_ACTIVITIES,
+    hypomorph_rates: tuple[float, ...] = HYPOMORPH_RATES,
 ) -> list[tuple]:
     """Create paired single-hypothesis jobs in deterministic order.
 
     Both hypotheses in a pair receive the same seed and all other parameter
     values; only ``--ta-origin`` differs.  Seeds vary by parameter combination
     and replicate index so terrain/population noise is sampled across the grid.
+    The CI-gene turnover and CI-strength axes default to singleton neutral
+    values so the original campaign shape is unchanged.
     """
     jobs = []
     combo_id = 0
-    for z, cost, recruit, migration, p0 in itertools.product(
-        benefits, costs, recruits, migrations, prevalences
+    for (
+        z,
+        cost,
+        recruit,
+        migration,
+        p0,
+        ci_loss_rate,
+        antitoxin_loss_rate,
+        lgt_rate,
+        recombination_rate,
+        ci_model,
+        toxin_enzymatic_activity,
+        hypomorph_rate,
+    ) in itertools.product(
+        benefits,
+        costs,
+        recruits,
+        migrations,
+        prevalences,
+        ci_loss_rates,
+        antitoxin_loss_rates,
+        lgt_rates,
+        recombination_rates,
+        ci_models,
+        toxin_enzymatic_activities,
+        hypomorph_rates,
     ):
         for seed_index in range(seed_count):
             seed = 1000 + combo_id * 10 + seed_index
@@ -104,6 +164,13 @@ def build_jobs(
                         p0,
                         seed_index,
                         days,
+                        ci_loss_rate,
+                        antitoxin_loss_rate,
+                        lgt_rate,
+                        recombination_rate,
+                        ci_model,
+                        toxin_enzymatic_activity,
+                        hypomorph_rate,
                     )
                 )
         combo_id += 1
@@ -125,6 +192,13 @@ def run_job(job: tuple) -> dict:
         p0,
         seed_index,
         days,
+        ci_loss_rate,
+        antitoxin_loss_rate,
+        lgt_rate,
+        recombination_rate,
+        ci_model,
+        toxin_enzymatic_activity,
+        hypomorph_rate,
     ) = job
     if hasattr(simbiosis, "_TERRAIN_CACHE"):
         simbiosis._TERRAIN_CACHE.clear()
@@ -137,6 +211,13 @@ def run_job(job: tuple) -> dict:
         "--migration-rate", str(migration),
         "--infected-males", str(p0),
         "--infected-females", str(p0),
+        "--ci-loss-rate", str(ci_loss_rate),
+        "--antitoxin-loss-rate", str(antitoxin_loss_rate),
+        "--lgt-rate", str(lgt_rate),
+        "--cif-recombination-rate", str(recombination_rate),
+        "--ci-model", str(ci_model),
+        "--toxin-enzymatic-activity", str(toxin_enzymatic_activity),
+        "--hypomorph-rate", str(hypomorph_rate),
         "--days", str(days),
         "--repeats", str(REPEATS_PER_JOB),
         "--seed", str(seed),
@@ -144,6 +225,18 @@ def run_job(job: tuple) -> dict:
         "--no-save",
         "--no-migration-log",
     ]
+    base = {
+        "combo_id": combo_id, "hypothesis": hypothesis, "seed": seed,
+        "seed_index": seed_index, "benefit": z, "cost": cost,
+        "recruit_rate": recruit, "migration": migration, "p0": p0,
+        "ci_loss_rate": ci_loss_rate,
+        "antitoxin_loss_rate": antitoxin_loss_rate,
+        "lgt_rate": lgt_rate,
+        "recombination_rate": recombination_rate,
+        "ci_model": ci_model,
+        "toxin_enzymatic_activity": toxin_enzymatic_activity,
+        "hypomorph_rate": hypomorph_rate,
+    }
     buf = io.StringIO()
     started = time.perf_counter()
     try:
@@ -151,9 +244,7 @@ def run_job(job: tuple) -> dict:
             rc = simbiosis.main(args)
     except Exception as exc:  # pragma: no cover - surfaced as a CSV error row
         return {
-            "combo_id": combo_id, "hypothesis": hypothesis, "seed": seed,
-            "seed_index": seed_index, "benefit": z, "cost": cost,
-            "recruit_rate": recruit, "migration": migration, "p0": p0,
+            **base,
             "rc": 1, "error": repr(exc), "seconds": time.perf_counter() - started,
         }
     elapsed = time.perf_counter() - started
@@ -168,31 +259,22 @@ def run_job(job: tuple) -> dict:
     )
     summary = re.search(
         rf"^{display_name}\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
-        r"(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$",
+        r"(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$",
         text,
         re.MULTILINE,
     )
     if not finished or not summary:
         return {
-            "combo_id": combo_id, "hypothesis": hypothesis, "seed": seed,
-            "seed_index": seed_index, "benefit": z, "cost": cost,
-            "recruit_rate": recruit, "migration": migration, "p0": p0,
+            **base,
             "rc": rc, "error": "parse failure", "seconds": elapsed,
         }
     final_ratio = finished.group(3)
     mean_day = summary.group(6)
     mean_prev = summary.group(7)
     complete_freq = summary.group(8)
+    functional_ci_freq = summary.group(9)
     return {
-        "combo_id": combo_id,
-        "hypothesis": hypothesis,
-        "seed": seed,
-        "seed_index": seed_index,
-        "benefit": z,
-        "cost": cost,
-        "recruit_rate": recruit,
-        "migration": migration,
-        "p0": p0,
+        **base,
         "rc": rc,
         "stop_reason": finished.group(1),
         "sim_day": int(finished.group(2)),
@@ -209,6 +291,11 @@ def run_job(job: tuple) -> dict:
         ),
         "complete_final_frequency": (
             None if complete_freq == "n/a" else float(complete_freq)
+        ),
+        "functional_ci_final_frequency": (
+            None
+            if functional_ci_freq == "n/a"
+            else float(functional_ci_freq)
         ),
         "seconds": elapsed,
         "error": "",
@@ -249,6 +336,9 @@ def _row_to_origin_record(row: dict) -> dict:
         fixation_day = _as_float(row.get("sim_day"))
     final_prevalence = _as_float(row.get("final_prevalence"))
     complete_frequency = _as_float(row.get("complete_final_frequency"))
+    functional_ci_frequency = _as_float(
+        row.get("functional_ci_final_frequency")
+    )
     return {
         "hypothesis": row.get("hypothesis"),
         "effect": _as_float(row.get("benefit"), 0.0),
@@ -265,6 +355,11 @@ def _row_to_origin_record(row: dict) -> dict:
         "completeFinalFrequency": (
             0.0 if complete_frequency is None else complete_frequency
         ),
+        "functionalCiFinalFrequency": (
+            0.0
+            if functional_ci_frequency is None
+            else functional_ci_frequency
+        ),
     }
 
 
@@ -274,12 +369,17 @@ def _summarize_rows(rows: list[dict]) -> dict:
     )
 
 
-def _unique_parameter_values(rows: list[dict], key: str) -> list[float]:
-    values: set[float] = set()
+def _unique_parameter_values(rows: list[dict], key: str) -> list:
+    values: set = set()
     for row in rows:
-        value = _as_float(row.get(key))
-        if value is not None:
-            values.add(value)
+        if key == "ci_model":
+            value = row.get(key)
+            if value not in (None, ""):
+                values.add(str(value))
+        else:
+            value = _as_float(row.get(key))
+            if value is not None:
+                values.add(value)
     return sorted(values)
 
 
@@ -293,11 +393,18 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
     for key, _ in PARAMETER_DIMENSIONS:
         entries = []
         for value in _unique_parameter_values(valid, key):
-            subset = [
-                row
-                for row in valid
-                if _as_float(row.get(key)) == value
-            ]
+            if key == "ci_model":
+                subset = [
+                    row
+                    for row in valid
+                    if str(row.get(key, "")) == value
+                ]
+            else:
+                subset = [
+                    row
+                    for row in valid
+                    if _as_float(row.get(key)) == value
+                ]
             entries.append({"value": value, "summary": _summarize_rows(subset)})
         by_parameter[key] = entries
 
@@ -324,6 +431,21 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
                 "recruit_rate": _as_float(first.get("recruit_rate")),
                 "migration": _as_float(first.get("migration")),
                 "p0": _as_float(first.get("p0")),
+                "ci_loss_rate": _as_float(first.get("ci_loss_rate"), 0.0),
+                "antitoxin_loss_rate": _as_float(
+                    first.get("antitoxin_loss_rate"), 0.0
+                ),
+                "lgt_rate": _as_float(first.get("lgt_rate"), 0.0),
+                "recombination_rate": _as_float(
+                    first.get("recombination_rate"), 0.0
+                ),
+                "ci_model": first.get("ci_model") or "ta",
+                "toxin_enzymatic_activity": _as_float(
+                    first.get("toxin_enzymatic_activity"), 1.0
+                ),
+                "hypomorph_rate": _as_float(
+                    first.get("hypomorph_rate"), 0.0
+                ),
                 "summary": _summarize_rows(subset),
             }
         )
@@ -360,8 +482,12 @@ def _fmt_value(value: float | None, digits: int = 3) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
-def _fmt_param(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:g}"
+def _fmt_param(value) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, str):
+        return value
+    return f"{value:g}"
 
 
 def _fmt_rate(stats: dict) -> str:
@@ -408,8 +534,9 @@ def format_sweep_summary(summary: dict) -> str:
         "",
         "| Origin | Runs | Fixed | Fixation rate (95% Wilson CI) | Exact | Near | "
         "Eradicated | Day limit | Recruited | Mean fixation day | "
-        "Mean final prevalence | Mean complete frequency |",
-        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Mean final prevalence | Mean complete frequency | "
+        "Mean functional CI frequency |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, name in (
         ("toxin-first", "Toxin-first"),
@@ -423,7 +550,8 @@ def format_sweep_summary(summary: dict) -> str:
             f"{stats['dayLimit']} | {stats['recruited']} | "
             f"{_fmt_value(stats['meanFixationDay'], 1)} | "
             f"{_fmt_value(stats['meanFinalPrevalence'])} | "
-            f"{_fmt_value(stats['meanCompleteFinalFrequency'])} |"
+            f"{_fmt_value(stats['meanCompleteFinalFrequency'])} | "
+            f"{_fmt_value(stats.get('meanFunctionalCiFinalFrequency'))} |"
         )
 
     paired = overall["paired"]
@@ -480,10 +608,13 @@ def format_sweep_summary(summary: dict) -> str:
                 "## Per-combination results",
                 "",
                 "| Combo | Benefit | Cost | Recruit | Migration | p0 | "
+                "CI loss | Antitoxin loss | LGT | Recomb | CI model | "
+                "Enzyme | Hypomorph | "
                 "Toxin fixed/runs | Antitoxin fixed/runs | Toxin-only | "
                 "Antitoxin-only | Both | Neither | Winner |",
                 "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-                "---: | ---: | ---: | ---: | --- |",
+                "---: | ---: | --- | ---: | ---: | "
+                "---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for entry in combinations:
@@ -497,6 +628,13 @@ def format_sweep_summary(summary: dict) -> str:
                 f"{_fmt_param(entry['recruit_rate'])} | "
                 f"{_fmt_param(entry['migration'])} | "
                 f"{_fmt_param(entry['p0'])} | "
+                f"{_fmt_param(entry.get('ci_loss_rate'))} | "
+                f"{_fmt_param(entry.get('antitoxin_loss_rate'))} | "
+                f"{_fmt_param(entry.get('lgt_rate'))} | "
+                f"{_fmt_param(entry.get('recombination_rate'))} | "
+                f"{_fmt_param(entry.get('ci_model'))} | "
+                f"{_fmt_param(entry.get('toxin_enzymatic_activity'))} | "
+                f"{_fmt_param(entry.get('hypomorph_rate'))} | "
                 f"{_fmt_fixed_fraction(toxin)} | "
                 f"{_fmt_fixed_fraction(antitoxin)} | "
                 f"{sub_paired['toxinFirstOnly']} | "
@@ -584,6 +722,60 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--migrations", default=None)
     parser.add_argument("--prevalences", default=None)
     parser.add_argument(
+        "--ci-loss-rates",
+        default=None,
+        help=(
+            "Optional comma-separated --ci-loss-rate values (default 0; "
+            "Martinez et al. 2020 cifB pseudogenization)."
+        ),
+    )
+    parser.add_argument(
+        "--antitoxin-loss-rates",
+        default=None,
+        help=(
+            "Optional comma-separated --antitoxin-loss-rate values (default 0; "
+            "conditional cifA loss after cifB)."
+        ),
+    )
+    parser.add_argument(
+        "--lgt-rates",
+        default=None,
+        help=(
+            "Optional comma-separated --lgt-rate values for intact-tandem "
+            "horizontal transfer (default 0)."
+        ),
+    )
+    parser.add_argument(
+        "--recombination-rates",
+        default=None,
+        help=(
+            "Optional comma-separated --cif-recombination-rate values "
+            "(default 0)."
+        ),
+    )
+    parser.add_argument(
+        "--ci-models",
+        default=None,
+        help="Optional comma-separated --ci-model values ta,2x1 (default ta).",
+    )
+    parser.add_argument(
+        "--toxin-enzymatic-activities",
+        default=None,
+        help=(
+            "Optional comma-separated --toxin-enzymatic-activity values "
+            "(default 1.0; e.g. 0.4167 for a V875L-like DUB hypomorph, "
+            "Beckmann et al. 2021)."
+        ),
+    )
+    parser.add_argument(
+        "--hypomorph-rates",
+        default=None,
+        help=(
+            "Optional comma-separated --hypomorph-rate values (default 0; "
+            "single-mutation catalytic weakening, Beckmann et al. 2021)."
+        ),
+    )
+    parser.add_argument(
         "--output",
         default=DEFAULT_OUTPUT,
         help=f"CSV output path (default: {DEFAULT_OUTPUT}).",
@@ -616,6 +808,13 @@ def main(argv: list[str] | None = None) -> int:
             float(part.strip()) for part in text.split(",") if part.strip()
         )
 
+    def strings(text, default):
+        if text is None:
+            return default
+        return tuple(
+            part.strip() for part in text.split(",") if part.strip()
+        )
+
     jobs = build_jobs(
         args.seeds,
         args.days,
@@ -624,6 +823,19 @@ def main(argv: list[str] | None = None) -> int:
         recruits=floats(args.recruits, RECRUIT_RATES),
         migrations=floats(args.migrations, MIGRATION_RATES),
         prevalences=floats(args.prevalences, PREVALENCES),
+        ci_loss_rates=floats(args.ci_loss_rates, CI_LOSS_RATES),
+        antitoxin_loss_rates=floats(
+            args.antitoxin_loss_rates, ANTITOXIN_LOSS_RATES
+        ),
+        lgt_rates=floats(args.lgt_rates, LGT_RATES),
+        recombination_rates=floats(
+            args.recombination_rates, RECOMBINATION_RATES
+        ),
+        ci_models=strings(args.ci_models, CI_MODELS),
+        toxin_enzymatic_activities=floats(
+            args.toxin_enzymatic_activities, TOXIN_ENZYMATIC_ACTIVITIES
+        ),
+        hypomorph_rates=floats(args.hypomorph_rates, HYPOMORPH_RATES),
     )
     if args.limit:
         jobs = jobs[: args.limit]

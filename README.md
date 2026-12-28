@@ -1,6 +1,6 @@
 # Simbiosis
 
-The bacteria *Wolbachia* is the most common reproductive parasite on Earth, a position it claimed through a very simple toxin-antidote system. Through the production of a lethal toxin in an infected male's testes and a matching antidote in an infected female's eggs, infection becomes advantageous and eventually necessary for successful reproduction. Described is a simple online simulation for modeling the emergence and spread of infectious agents like *Wolbachia* in mosquito populations, which is helping to elucidate how such a "chicken vs. egg" system evolved in the first place.
+The bacteria *Wolbachia* is the most common reproductive parasite on Earth, a position it claimed through a very simple toxin-antidote system. Through the production of a lethal toxin in an infected male's testes and a matching antidote in an infected female's eggs, infection becomes advantageous and eventually necessary for successful reproduction. This repository provides a Python agent-based simulation for modeling the emergence and spread of infectious agents like *Wolbachia* in mosquito populations, which is helping to elucidate how such a "chicken vs. egg" system evolved in the first place.
 
 This work builds off “Modeling emergence of Wolbachia toxin-antidote protein functions with an evolutionary algorithm” by Beckmann *et al.*, published in 2023.
 
@@ -11,12 +11,13 @@ This work builds off “Modeling emergence of Wolbachia toxin-antidote protein f
 | [`simbiosis.py`](./simbiosis.py) | Standard-library-only Python 3 agent-based simulation, analytical helpers and CLI. |
 | [`ta_origin_sweep.py`](./ta_origin_sweep.py) | Standard-library parallel driver that runs paired toxin-first/antitoxin-first parameter sweeps through the `simbiosis.py` CLI. |
 | [`tests/test_simbiosis.py`](./tests/test_simbiosis.py) | `pytest` suite covering the analytical helpers, agent-based rules, origin study, sweep driver and CLI output. |
-| [`world/`](./world) | The original browser simulation (canvas display, terrain map editor and charts). The Python CLI mirrors its grid, terrain and colour conventions. |
 | [`background/`](./background) | Reference papers, paper notes and project notes used for the model's biological assumptions. |
 
-[`simbiosis.py`](./simbiosis.py) renders the simulation to the terminal as a matrix of coloured `■` characters that updates in place each day. The live view uses the terminal's alternate screen buffer, so redraws do not accumulate in scrollback; when output is redirected it prints a single final snapshot instead. Red cells are uninfected, blue cells are infected, and white cells are empty (mixed cells are purple), matching the web canvas. The environment map is shown beside the infection map: with colour, cyan is water, green is grass and brown is mountain; with `--no-color`, they use `~`, `.` and `^`.
+Inside [`simbiosis.py`](./simbiosis.py), every scalar CLI and preset option is declared once in `SCALAR_OPTIONS` (the repertoire/density/expression entries in `NATURE_OPTIONS` plus the remaining traits and runtime options). Argument parsing, preset resolution, range validation, `scenarioParameters` serialization and `ExperimentParams` construction all derive from that table. Long running rules are split into focused helpers: `Insect.reproduce` delegates brood size, transmission grouping, hatch probability and offspring creation; `Wolbachia.binary_fission` delegates mutation, CI loss, hypomorph activity, repertoire changes and lineage recording; and `SimulationEngine.run` delegates founding, daily statistics, population regulation, display and finalization. `main` is a short pipeline over `ResolvedParameters`, `RunSpec`, `_build_experiment` and the output writers.
 
-If no terrain map is supplied, the program generates one on startup using the same rules as the web map editor: every cell is grass, each cell has a 6.25% chance of becoming water, and a mountain line is drawn between random points on opposite edges. A map can also be loaded from a JSON matrix with `--terrain-file`.
+[`simbiosis.py`](./simbiosis.py) renders the simulation to the terminal as a matrix of coloured `■` characters that updates in place each day. The live view uses the terminal's alternate screen buffer, so redraws do not accumulate in scrollback; when output is redirected it prints a single final snapshot instead. Red cells are uninfected, blue cells are infected, and white cells are empty (mixed cells are purple). The environment map is shown beside the infection map: with colour, cyan is water, green is grass and brown is mountain; with `--no-color`, they use `~`, `.` and `^`.
+
+If no terrain map is supplied, the program generates one on startup: every cell is grass, each cell has a 6.25% chance of becoming water, and a mountain line is drawn between random points on opposite edges. A map can also be loaded from a JSON matrix with `--terrain-file`.
 
 A bare `python simbiosis.py` runs the paired toxin-first/antitoxin-first study (`--preset ta-origin`): an 18×18 grid, 32 insects per cell, two benefit strengths, three paired seeds and both hypotheses (12 runs). Use `--preset fine-commensal` for the calibrated single-run scenario.
 
@@ -49,6 +50,19 @@ python simbiosis.py --preset wild-mutualist --days 150 --seed 1
 python simbiosis.py --preset colony-ci --days 150 --seed 1
 python simbiosis.py --preset coinfection --days 150 --seed 1
 python simbiosis.py --preset coinfection --host-antidote-rate 0.5 --lgt-rate 0.01
+
+# CI-gene turnover after fixation (Martinez et al. 2020, msaa209)
+python simbiosis.py --preset cif-turnover --days 300 --seed 1 --display never --no-save
+
+# wYak-like weak CI from a V875L DUB hypomorph + inactive cin toxin (Beckmann et al. 2021)
+python simbiosis.py --preset wyak-hypomorph --days 150 --seed 1 --display never --no-save
+
+# Explicit hypomorph mutation and per-module activities
+python simbiosis.py --preset fine-commensal --hypomorph-rate 0.0005 --days 200 --seed 1 --display never --no-save
+python simbiosis.py --preset fine-commensal --toxin-pairs 2 --module-types I,IV --module-activities 0.42,0 --days 200 --seed 1 --display never --no-save
+
+# Multi-Type repertoire: cid Type I + divergent Type V, same-Type recombination only
+python simbiosis.py --preset wpip-repertoire --toxin-pairs 2 --cin-modules 0 --module-types I,V --days 120 --seed 1
 
 # Single infected female introduction / well-mixed finite-N comparison
 python simbiosis.py --infected-female-count 1 --infected-male-count 0 --well-mixed --days 300 --seed 1
@@ -141,7 +155,7 @@ For each brood of a mated female:
 1. **Egg count.** The base brood is `round(100 × host baseline_fecundity)`. Each carried strain multiplies the brood by its effective relative fecundity (`effective_relative_fecundity`); the product applies when a host carries multiple strains. Carrying host chromosomal antidotes multiplies eggs by `(1 − --host-antidote-cost)^number_of_antidotes`.
 2. **Maternal transmission.** Each strain is transmitted independently with probability `effective_transmission`, which combines `maternal_transmission_rate`, `ovarian_tropism` and intracellular density. Eggs are grouped by the exact subset of strains they inherit, so co-transmission of two strains has probability d₁ × d₂.
 3. **CI and rescue.** A male expresses every functional toxin module carried by every strain he carries. Each male toxin module is checked against the egg's inherited strains and the mother's host antidotes:
-   - Module kill strength is `1 − (1 − kill)^copies`, where `kill` is the strain's context-dependent `effective_ci_kill_rate` and `copies` is the module copy number (saturating returns for extra toxin copies).
+   - Module kill strength is `1 − (1 − kill × activity)^copies`, where `kill` is the strain's context-dependent `effective_ci_kill_rate`, `activity` is the per-module catalytic efficiency (hypomorphs; default 1.0, Beckmann et al. 2021) and `copies` is the module copy number (saturating returns for extra toxin copies).
    - The egg rescues a module if any host antidote matches it or any inherited strain carries a matching functional antitoxin. The rescue strength is the maximum match, weighted by that strain's `ci_rescue_rate`, `binding_affinity` and the lock-and-key bit-match fraction.
    - The hatch factor for one module is `1 − module_kill × (1 − rescue)`; factors across modules and across all of the father's strains multiply.
    - In `--ci-model 2x1`, a male module without a functional antitoxin (cifA-like partner) is inert: sterility requires both cifA and cifB, while only cifA contributes rescue.
@@ -151,7 +165,7 @@ For each brood of a mated female:
 ```mermaid
 flowchart TD
     A["Male strain and toxin module"] --> B["Context-dependent kill: s_h x somatic tropism x localization x enzymatic activity x male density x age decay x temperature"]
-    B --> C["Module kill = 1 - (1 - kill)^copies"]
+    B --> C["Module kill = 1 - (1 - kill x module activity)^copies"]
     D["Egg inherited strains and maternal host antidotes"] --> E["Best rescue = max(host antidote match, strain rescue x binding affinity x bit-match)"]
     C --> F["Module hatch factor = 1 - module_kill x (1 - rescue)"]
     E --> F
@@ -167,8 +181,10 @@ Each strain's CI system is a list of toxin-antitoxin tandems represented by `Cif
 - `toxin_state` and `antitoxin_state`: `functional`, `degraded` or `absent`.
 - `copies`: tandem copy number (1–8). Extra copies raise toxin dosage; antitoxin copies do not increase rescue.
 - `family`: `cid` (amplified, polymorphic) or `cin` (monomorphic; never mutates, recombines or amplifies).
+- `cif_type`: phylogenetic Type `I`–`V` from Martinez et al. (2020, [msaa209.pdf](./background/papers/set_2/msaa209.pdf)). Type I is the cid-like deubiquitinase clade, Types II–IV are cin-like PD-(D/E)XK nucleases and Type V is a divergent mixed-domain assemblage; `mechanism` reports the inferred catalytic class.
+- `activity`: per-module catalytic efficiency (0–1, default 1.0) applied to that module's toxin kill before copy-number saturation. A single hypomorphic mutation multiplies it by about 1/2.4, calibrated to the wYak CidB V875L DUB-domain mutation that reduced K63 deubiquitylation efficiency ~2.4-fold and transgenic CI strength ~2.6-fold (Beckmann et al. 2021, [PDF](./background/papers/set_2/beckmann-et-al-2021-a-single-mutation-weakens-symbiont-induced-reproductive-manipulation-through-reductions-in.pdf)); rescue via the antitoxin is unchanged.
 
-`--toxin-pairs` sets the repertoire size (1–6), `--cin-modules` makes that many of the modules monomorphic cin-like tandems, and `--module-copies` sets the initial amplification of cid-like modules. A hybrid repertoire can therefore begin with amplified cid tandems plus one or more cin tandems. Repertoire size is capped at 12 modules (`MAX_MODULES`), including variants split from amplified copies.
+`--toxin-pairs` sets the repertoire size (1–7; Martinez et al. 2020 found up to seven syntenic cifA–cifB pairs per genome), `--module-types` assigns comma-separated Types `I`–`V` to modules in order (unspecified modules default to Type I for cid and Type IV for cin), `--module-activities` assigns comma-separated initial catalytic activities to modules in order (default 1.0), `--cin-modules` makes that many of the modules monomorphic cin-like tandems, and `--module-copies` sets the initial amplification of cid-like modules. A hybrid repertoire can therefore begin with amplified cid tandems plus one or more cin tandems. Repertoire size is capped at 12 modules (`MAX_MODULES`), including variants split from amplified copies.
 
 A strain's primary module is exposed through `toxin`, `antitoxin`, `toxin_state` and `antitoxin_state`; `additional_pairs` exposes the remaining modules. `match_lock_and_key` returns the primary-module bit-match fraction, while `best_self_rescue` returns the best match between a toxin and the strain's own functional antitoxins.
 
@@ -176,7 +192,7 @@ A strain's primary module is exposed through `toxin`, `antitoxin`, `toxin_state`
 
 - `--wolbachia-density` (attribute `density`, mutable, 0.05–3.0) scales CI strength, the deviation of fecundity from 1 and transmission fidelity.
 - `--host-autophagy`, `--autophagy-male-effect`, `--autophagy-female-effect`, `--cifb-autophagy-evasion` and `--autophagy-sensitivity` implement host-autophagy regulation. In the male gonadal hub, autophagy lowers density unless a functional CifB-like toxin evades it; in the female germline autophagy raises density. Strain sensitivity can make a strain insensitive (`autophagy_sensitivity` ≈ 0).
-- `--toxin-localization` and `--toxin-enzymatic-activity` are mutable toxin efficiency multipliers that scale CI kill. Localisation mutates four times faster and enzymatic activity one quarter as fast as the default per-trait rate.
+- `--toxin-localization` and `--toxin-enzymatic-activity` are mutable toxin efficiency multipliers that scale CI kill. Localisation mutates four times faster and enzymatic activity one quarter as fast as the default per-trait rate. Since Beckmann et al. (2021) mapped the wYak CidB V875L mutation to ~2.4-fold lower DUB efficiency and ~2.6-fold weaker transgenic CI, a V875L-like hypomorph is represented by a strain-level `--toxin-enzymatic-activity 0.4167` or per-module `--module-activities 0.4167`; higher copy number or density can partly restore CI (overexpression/MTD-like), while `toxin_state="degraded"` is a truncation/catalytic-null such as CidwMel(NTΔ) that is not rescued by dosage but retains antitoxin rescue capability.
 - `--ci-age-decay-rate` reduces kill after male age 14 by `1 − rate × (age − 14)`.
 - `--temperature`, `--temperature-amplitude`, `--temperature-period` and `--ci-temperature-sensitivity` add thermal context. Temperature is `--temperature + amplitude × (seasonal sine + 0.5 × cell microclimate offset)`; kill is multiplied by `1 + sensitivity × (T − 25) / 10`, clamped to [0, 1].
 - `--fitness-cv` and `--seasonal-amplitude`/`--seasonal-period` add a shared daily multiplier to infected-female fecundity: a lognormal factor with the requested coefficient of variation and an optional sine seasonal term.
@@ -192,10 +208,12 @@ A strain's primary module is exposed through `toxin`, `antitoxin`, `toxin_state`
 ### Evolution, loss and transfer
 
 - **Point mutation.** `--mutation-rate` (default 0) is a per-trait per-birth probability. Specificity mutations flip one shared toxin/antitoxin bit (keeping a module self-cognate) and, for an amplified tandem, split off a diverging single-copy variant. Quantitative traits move by a random ± amount up to 0.05 and are clamped to their bounds. Core mutable traits are relative fecundity, maternal transmission, relative survival, CI kill rate and CI rescue rate. During actual simulation births, real-world traits also mutate: biotin provisioning, metabolic cost, ovarian tropism, somatic tropism, binding affinity, toxin localisation, toxin enzymatic activity, density and autophagy sensitivity.
-- **CI loss.** `--ci-loss-rate` degrades one functional toxin module at a time; the strain stops inducing CI (`ci_kill_rate = 0`) only when its last functional toxin is gone. The antitoxin remains, so a non-CI descendant can still rescue.
-- **Conditional antitoxin loss.** `--antitoxin-loss-rate` may degrade a functional antitoxin only when its toxin is already inert or another functional antitoxin still fully matches that toxin. This is the cidA-loss pattern in which the strain's own cidB remains rescued by another tandem.
-- **Repertoire rearrangement.** `--cif-recombination-rate` crosses toxin or antitoxin interfaces of two cid modules; `--module-duplication-rate` amplifies a tandem up to 8 copies; `--module-deletion-rate` loses a copy, or a whole tandem when only one copy remains (never the last module). cin modules are protected from all of these.
-- **Lateral gene transfer.** `--lgt-rate` acts per co-infected host per day: a donor and recipient strain are chosen, the host may capture a distinct toxin variant as a host antidote, and a donor tandem is transferred into a daughter of the recipient strain (filling a degraded-toxin slot first, otherwise extending or replacing within the repertoire cap). The transferred lineage gets a new `strain_id`, `parentStrainId` and `origin = "lgt"`.
+- **CI loss.** `--ci-loss-rate` is a per-locus, per-birth probability that each functional toxin (cifB-like) module degrades independently; a strain with several functional toxin modules therefore gives every locus its own neutral mutation opportunity, matching the similar per-site loss-of-function rates reported by Martinez et al. (2020, msaa209). The strain stops inducing CI (`ci_kill_rate = 0`) only when its last functional toxin is gone. The antitoxin remains, so a non-CI descendant can still rescue. `cifLossOrder` counts cifB-first and cifA-first loss events.
+- **Hypomorphic catalytic mutation.** `--hypomorph-rate` is a per-locus, per-birth probability that a functional toxin module acquires a single hypomorphic mutation multiplying its `activity` by 1/2.4, calibrated to the wYak CidB V875L DUB-domain mutation (Beckmann et al. 2021, PNAS 118:e2113271118). Unlike a degraded/truncated toxin, the hypomorph retains the functional locus and full antitoxin rescue and can be partially compensated by extra copies or higher density; events are counted under `repertoireEvents["hypomorph"]`.
+- **Conditional antitoxin loss.** `--antitoxin-loss-rate` may degrade a functional antitoxin only when its toxin is already inert or another functional antitoxin still rescues the strain; when the toxin is inert, the antitoxin is also blocked if another functional toxin in the strain still depends on it as its best rescue. This captures the paper's cifB-first pseudogenization order (27.8% of cifB vs 12.1% of cifA sequences carry loss-of-function mutations) and the 2024 cidA-loss pattern in which the strain's own cidB remains rescued by another tandem.
+- **Pseudogene fate.** `--pseudogene-excision-rate` excises one degraded (pseudogenized) module per birth while at least one module remains, modelling the paper's inference that pseudogenes rarely persist and are eliminated by prophage excision or loss of the infection.
+- **Repertoire rearrangement.** `--cif-recombination-rate` crosses toxin or antitoxin interfaces of two cid modules **of the same cif Type only**, matching Martinez et al.'s finding that 82/83 recombination events occurred within a Type and none between Types; `--module-duplication-rate` amplifies a tandem up to 8 copies; `--module-deletion-rate` loses a copy, or a whole tandem when only one copy remains (never the last module). cin modules are protected from all of these.
+- **Lateral gene transfer.** `--lgt-rate` acts per co-infected host per day: a donor and recipient strain are chosen, the host may capture a distinct toxin variant as a host antidote, and **an intact functional toxin–antitoxin tandem** from the donor is transferred into a daughter of the recipient strain (filling a degraded-toxin slot first, otherwise extending or replacing within the repertoire cap). Pseudogenized tandems are not used as a fallback donor, matching Martinez et al.'s finding that cifA–cifB pairs move as syntenic units and pseudogenes are rarely horizontally transmitted. The transferred lineage gets a new `strain_id`, `parentStrainId` and `origin = "lgt"`.
 - **Horizontal transmission.** `--horizontal-transmission-rate` moves clones of somatic-tropic strains from infected donors to uninfected hosts in the same cell; transfer probability is scaled by `somatic_tropism` and local host density relative to carrying capacity.
 - **Lineages.** Every new lineage records its parent and an origin label (for example `founder`, `mutation`, `ci_loss`, `lgt`, `mutation+ci_loss`, `recruit_antitoxin` or `recruit_toxin`). `lineageEvents` lists parent/child splits and `lineageTree` nests them.
 
@@ -218,6 +236,8 @@ Presets supply complete baseline parameter sets. Any option supplied on the comm
 | `colony-ci` | `s_h=0.95, F=0.95, d=0.99, β=0.95, metabolic_cost=0.02, ovarian_tropism=0.95, somatic_tropism=1, fitness_cv=0.2, ci_loss_rate=0.0001, lgt_rate=0.001, horizontal_transmission_rate=0.02, ci_age_decay_rate=0.01, bottleneck_period=30, bottleneck_survival=0.35` | wCfeJ-like CI strain persisting under colony bottlenecks, somatic transfer and occasional CI loss. |
 | `coinfection` | `wild-mutualist`-like primary strain plus a wCfeJ-like secondary strain (`founder_strain_count=2`, secondary `s_h=0.95, F=0.95, d=0.99, β=0.95, ovarian_tropism=0.95, somatic_tropism=1`), `lgt_rate=0.001`, `horizontal_transmission_rate=0.005`, `bottleneck_period=30`, `bottleneck_survival=0.7` | wCfeT-like mutualist and wCfeJ-like CI strain seeded together, with co-infection, LGT and bottlenecks. |
 | `wpip-repertoire` | `s_h=0.9, F=0.95, d=0.99, β=1, lock_key_bits=6, toxin_pairs=4, cin_modules=1, module_copies=2, mutation_rate=0.001, cif_recombination_rate=0.002, module_duplication_rate=0.002, module_deletion_rate=0.002, antitoxin_loss_rate=0.001, ci_loss_rate=0.0002, isolation_days=60` | wPip-like amplified cid/cin repertoire diversifying in 60 days of west/east isolation before secondary contact. |
+| `cif-turnover` | `s_h=0.9, F=0.95, d=0.99, β=0.95, max_clutches=3, metabolic_cost=0.02, toxin_pairs=2, cin_modules=1, module_copies=2, lock_key_bits=6, mutation_rate=0.0005, ci_loss_rate=0.0005, antitoxin_loss_rate=0.001, pseudogene_excision_rate=0.001, cif_recombination_rate=0.001, lgt_rate=0.001, post_fixation_days=120, width=18, height=18, carrying_capacity=32, days=600, display=never` | Martinez et al. (2020) CI-gene life-and-death scenario: amplified cid Type I + cin Type IV repertoires, post-fixation pseudogenization, excision, recombination and intact-pair LGT. |
+| `wyak-hypomorph` | `s_h=0.56, rescue=1, F=1, d=0.99, β=0.95, max_clutches=3, metabolic_cost=0.02, toxin_pairs=2, cin_modules=1, module_types=[I, IV], module_activities=[0.4167, 0.0], lock_key_bits=6, display=never` | Beckmann et al. (2021) wYak-like weak CI: CidB V875L-like DUB hypomorph plus a transgenically inactive cin toxin whose antitoxin rescue remains intact; wild-type hatch is 0.44 and hypomorph hatch is ~0.765. |
 | `ta-origin` (default) | `s_h=0.95, rescue=1, F=1, d=0.999, β=1, max_clutches=3, metabolic_cost=0.05, migration_rate=1, ta_recruit_rate=0.02, ta_origin=both, benefits=0.15 and 0.30, width=18, height=18, carrying_capacity=32, days=1600, repeats=3, display=never` | Paired toxin-first vs antitoxin-first origin study; prints the origin summary table. |
 
 The three legacy Fine/Turelli presets use `max_clutches=0` to preserve their uncapped calibration. All other scenarios use the default cap of 3 broods per female unless `--max-clutches` overrides it.
@@ -236,7 +256,7 @@ All parameters are validated before a run. Any option not given inherits the pre
 | `--carrying-capacity` | preset, else 64 | Insects per cell (global population cap in `--well-mixed` mode is width × height × capacity). |
 | `--repeats` | preset, else 1 | Number of runs per grid point; in the paired origin study, paired seeds per benefit level. |
 | `--seed` | none | Seed for reproducible runs. A paired study derives `study_seed + pair_id` per pair (study seed defaults to 1). |
-| `--terrain-file` | generated terrain | JSON matrix of `"grass"`, `"water"`, `"mountain"` or map-editor colour names (`ForestGreen`, `DarkTurquoise`, `SaddleBrown`, and lowercase variants). |
+| `--terrain-file` | generated terrain | JSON matrix of `"grass"`, `"water"`, `"mountain"` or colour names (`ForestGreen`, `DarkTurquoise`, `SaddleBrown`, and lowercase variants). |
 | `--infected-males`, `--infected-females` | 0.25 | Initial infected fractions; comma-separated lists form a grid. |
 | `--infected-male-count`, `--infected-female-count` | none | Exact initial infected counts, overriding the fractions (for example `1` female and `0` males for a single-founder introduction). |
 | `--mating-mode` | random | `random` or `tournament` (3-male host-quality tournament). |
@@ -264,7 +284,9 @@ All parameters are validated before a run. Any option not given inherits the pre
 | `--ci-rescue-rate` | preset | 0–1 | Rescue probability for compatible infected eggs. |
 | `--mutation-rate` | preset, else 0 | 0–1 | Per-trait per-birth mutation probability; 0 keeps traits fixed. |
 | `--lock-key-bits` | preset, else 4 | 1–8 | Length of each toxin/antitoxin specificity bit vector. |
-| `--toxin-pairs` | 1 | 1–6 | Number of toxin-antitoxin modules per strain. |
+| `--toxin-pairs` | 1 | 1–7 | Number of toxin-antitoxin modules per strain (maximum seven observed by Martinez et al. 2020). |
+| `--module-types` | default family Types | `I`–`V`, comma-separated | cif Type assigned to modules in order; default cid = `I`, cin = `IV`. Recombination is restricted to the same Type. |
+| `--module-activities` | 1.0 | 0–1, comma-separated | Initial catalytic activity assigned to modules in order; a V875L-like DUB hypomorph is ~0.4167 (Beckmann et al. 2021). |
 | `--binding-affinity` | 1.0 | 0–2 | Scales rescue efficiency; mutable with `--mutation-rate`. |
 | `--toxin-state`, `--antitoxin-state` | functional | functional, degraded, absent | Initial state of every module's toxin or antitoxin locus. |
 | `--max-clutches` | 3; legacy presets 0 | ≥0 | Maximum broods per female; 0 disables the cap. |
@@ -285,11 +307,13 @@ All parameters are validated before a run. Any option not given inherits the pre
 | --- | --- | --- | --- |
 | `--module-copies` | 1 | 1–8 | Initial copy number of each cid module. |
 | `--cin-modules` | 0 | 0–`--toxin-pairs` | How many modules are monomorphic cin-like tandems. |
-| `--cif-recombination-rate` | 0.0 | 0–1 | Per-birth probability of a cid interface crossover creating a chimeric specificity. |
+| `--cif-recombination-rate` | 0.0 | 0–1 | Per-birth probability of a cid interface crossover between modules of the same cif Type, creating a chimeric specificity (Martinez et al. 2020: 82/83 within-Type events). |
 | `--module-duplication-rate` | 0.0 | 0–1 | Per-birth probability of adding a copy to a cid tandem. |
 | `--module-deletion-rate` | 0.0 | 0–1 | Per-birth probability of losing a copy or a whole tandem (never the last). |
-| `--ci-loss-rate` | 0.0 | 0–1 | Per-birth probability of degrading one functional toxin module. |
-| `--antitoxin-loss-rate` | 0.0 | 0–1 | Per-birth probability of losing an antitoxin when its toxin is inert or redundantly rescued. |
+| `--ci-loss-rate` | 0.0 | 0–1 | Per-locus, per-birth probability of degrading each functional toxin (cifB-like) module (Martinez et al. 2020). |
+| `--hypomorph-rate` | 0.0 | 0–1 | Per-locus, per-birth probability that a functional toxin module acquires a single catalytic hypomorph mutation multiplying its activity by 1/2.4 (Beckmann et al. 2021). |
+| `--antitoxin-loss-rate` | 0.0 | 0–1 | Per-birth probability of losing an antitoxin when its toxin is inert or redundantly rescued; blocked if another functional toxin still depends on it. |
+| `--pseudogene-excision-rate` | 0.0 | 0–1 | Per-birth probability of excising one degraded module while at least one module remains (Martinez et al. 2020 pseudogene elimination). |
 | `--orphan-toxin-cost` | 0.5 | 0–1 | Fecundity cost per unit of unrescued active toxin (disabled in `2x1` and for toxin-only founders). |
 | `--ci-model` | `ta` | `ta`, `2x1` | `ta` lets a toxin act alone; `2x1` requires cifA and cifB in the male while only cifA rescues. |
 | `--wolbachia-density` | 1.0 | 0.05–3.0 | Relative intracellular density scaling CI, fecundity and transmission fidelity. |
@@ -299,14 +323,14 @@ All parameters are validated before a run. Any option not given inherits the pre
 | `--cifb-autophagy-evasion` | 0.0 | 0–1 | Fraction of male-hub repression removed by a functional CifB-like toxin. |
 | `--autophagy-sensitivity` | 1.0 | 0–2 | Strain sensitivity to host autophagy. |
 | `--toxin-localization` | 1.0 | 0–1 | Efficiency of toxin nuclear-localisation/secretion signals; fast-mutating. |
-| `--toxin-enzymatic-activity` | 1.0 | 0–1 | Toxin enzymatic activity multiplier; slow-mutating. |
+| `--toxin-enzymatic-activity` | 1.0 | 0–1 | Strain-level toxin DUB/nuclease enzymatic activity multiplier; slow-mutating. A V875L-like hypomorph is ~0.4167 (Beckmann et al. 2021). |
 | `--developmental-curing-rate` | 0.0 | 0–1 | Probability an infected offspring is cured during development. |
 | `--paternal-transmission-rate` | 0.0 | 0–1 | Laboratory-only paternal transmission probability. |
 | `--biotin-provisioning` | 0.0 | 0–5 | Condition-dependent provisioning benefit, largest in resource-poor cells. |
 | `--metabolic-cost` | 0.0 | 0–5 | Fecundity cost subtracted from infected females. |
 | `--ovarian-tropism` | 1.0 | 0–1 | Scales maternal transmission. |
 | `--somatic-tropism` | 1.0 | 0–1 | Scales CI induction and horizontal transmission. |
-| `--lgt-rate` | 0.0 | 0–1 | Per-host per-day lateral gene transfer and host-antidote capture probability. |
+| `--lgt-rate` | 0.0 | 0–1 | Per-host per-day lateral gene transfer and host-antidote capture probability; tandem transfer requires an intact functional toxin–antitoxin pair (Martinez et al. 2020). |
 | `--horizontal-transmission-rate` | 0.0 | 0–1 | Per-host per-day host-to-host transfer probability for somatic-tropic strains. |
 | `--ci-age-decay-rate` | 0.0 | 0–1 | Per-day post-maturity CI decay (starts after age 14). |
 | `--temperature` | 25.0 | any number | Base temperature for context-dependent CI. |
@@ -350,14 +374,14 @@ All parameters are validated before a run. Any option not given inherits the pre
 | Function | Purpose |
 | --- | --- |
 | `generate_terrain(width=36, height=36)` | Generates grass with 6.25% water and a mountain line between opposite edge points. |
-| `load_terrain(path, width, height)` | Loads and validates a height×width JSON terrain matrix, accepting terrain names or web editor colour names. |
+| `load_terrain(path, width, height)` | Loads and validates a height×width JSON terrain matrix, accepting terrain names or colour names. |
 | `k_tournament_with_replacement(eligible_males, k=3)` | Selects a male by sampling k candidates and keeping the highest host baseline quality (ties broken randomly). |
 | `write_experiment_json(experiment, path)` | Writes the experiment JSON header and streams the migration pattern log in chunks. |
 | `write_trend_csv(experiment, path)` | Writes daily infection, CI, fecundity, transmission, survival, co-infection, antidote and relatedness series. |
 | `write_trend_svg(experiment, path)` | Writes a dependency-free SVG line graph of infection, CI kill, CI rescue, relative F and co-infection. |
 | `build_argument_parser()` | Builds the full CLI parser, including generated flags from `NATURE_OPTIONS`. |
 | `main(argv=None)` | Resolves presets and lists, validates bounds, builds the sweep grid or paired study, runs experiments, writes outputs and prints origin summaries. |
-| `_origin_run_record(experiment, hypothesis, effect, seed, pair_id)` | Converts one origin run into a record (fixed, exact/near, prevalence, recruitment, complete-complex frequency). |
+| `_origin_run_record(experiment, hypothesis, effect, seed, pair_id)` | Converts one origin run into a record (fixed, exact/near, prevalence, recruitment, complete-complex and functional-CI frequency). |
 | `_summarize_origin_records(records)` | Aggregates fixed/eradicated/day-limit counts, means, fixation rates with 95% Wilson intervals, paired wins and exact McNemar p-value, and chooses the winner or tie. |
 | `_format_origin_summary(summary)` | Formats the terminal origin-study summary table. |
 | `_trend_output_path(template, index, total)` | Expands `{index}` or appends an index suffix when multiple runs write trend files. |
@@ -371,8 +395,8 @@ All parameters are validated before a run. Any option not given inherits the pre
 | Class | Responsibilities |
 | --- | --- |
 | `_Opt` / `NATURE_OPTIONS` | Declarative table of scenario options: name, default, low/high bounds, choices and help text. `main` uses it to generate CLI flags, validate values, populate `ExperimentParams` and serialize `scenarioParameters`. |
-| `CifModule` | One toxin-antitoxin tandem: `toxin`, `antitoxin`, `toxin_state`, `antitoxin_state`, `copies`, `family`; `copy()` clones it and `describe()` returns JSON metadata. |
-| `Wolbachia` | One heritable strain. Holds modules, binding affinity, quantitative traits, density/autophagy/toxin efficiency traits, origin phase and lineage IDs. Key methods: `ci_is_active`, `match_lock_and_key`, `module_count`, `total_copies`, `has_functional_toxin`, `has_functional_antitoxin`, `best_self_rescue`, `orphan_toxin_load`, `antitoxin_loss_allowed`, `tissue_density`, `effective_transmission`, `effective_relative_fecundity`, `effective_ci_kill_rate` and `binary_fission` (cloning, mutation, CI loss, repertoire rearrangement and recruitment). Properties expose the primary module and `additional_pairs`. |
+| `CifModule` | One toxin-antitoxin tandem: `toxin`, `antitoxin`, `toxin_state`, `antitoxin_state`, `copies`, `family`, `cif_type`, `activity`; `copy()` clones it and `describe()` returns JSON metadata. |
+| `Wolbachia` | One heritable strain. Holds modules, binding affinity, quantitative traits, density/autophagy/toxin efficiency traits, origin phase and lineage IDs. Key methods: `ci_is_active`, `match_lock_and_key`, `module_count`, `total_copies`, `has_functional_toxin`, `has_functional_antitoxin`, `best_self_rescue`, `orphan_toxin_load`, `antitoxin_loss_allowed`, `tissue_density`, `effective_transmission`, `effective_relative_fecundity`, `effective_ci_kill_rate`, `intrinsic_ci_strength` and `binary_fission` (cloning, mutation, CI loss, repertoire rearrangement and recruitment). Properties expose the primary module and `additional_pairs`. |
 | `Insect` | One mosquito. Holds sex, infection list (`_infections`), host antidote list (`_antidotes`), `baseline_fecundity`, position, age, breeding cooldown, clutch count, blood state and last brood size. Methods: `strains`, `host_antidote`, `capture_antidote`, `has_strain`, `introduce_infection`, `can_traverse_cell`, `move_to_cell`, `migrate`, `age_up`, `reproduce` and `_die`. |
 | `MapCell` | One world cell: coordinates, terrain type, `nitrogen_in_environment`, `amino_acids_to_analogues_ratio` and its insect list. |
 | `World` | Grid of `MapCell`s, terrain matrix, cached nearest-water/land lists, optional isolation barrier (`barrier_x`, `barrier_active`), `populate` and `flatten_insects`. |
@@ -402,7 +426,7 @@ All parameters are validated before a run. Any option not given inherits the pre
 | `Experiment.trend_summary_json()` | Summarizes prevalence and CI kill and estimates oscillation periods. |
 | `Experiment.to_json_dict()` | Assembles the JSON header without streaming the migration log. |
 | `ConsoleDisplay._cell_rgb(cell)` | Maps a cell's infected/uninfected counts to the red/blue/white/purple colour. |
-| `ConsoleDisplay._render_terrain_row(row)` | Renders one environment row with web colours or the no-colour symbols. |
+| `ConsoleDisplay._render_terrain_row(row)` | Renders one environment row with ANSI colours or the no-colour symbols. |
 | `ConsoleDisplay._render(world, day, infected, total)` | Renders the combined infection and environment maps plus legend. |
 | `ConsoleDisplay.begin_experiment(label)` / `draw(...)` / `end_experiment(...)` / `close()` | Manage the alternate-screen live view, in-place redraws, durable final summary and terminal restoration. |
 | `ConsoleDisplay._write`, `_leave_alt_screen`, `_show_cursor` | Low-level stream, alternate-screen and cursor helpers. |
@@ -456,7 +480,7 @@ sequenceDiagram
     CLI->>S: Summarize fixed counts and paired wins
 ```
 
-`--ta-origin` also accepts `toxin-first`, `antitoxin-first` or `none` for single-run studies; `none` preserves all legacy presets. The final report prints fixed runs, exact vs near fixation, recruitment counts, mean fixation day, mean final prevalence, mean complete-complex frequency and paired wins/losses. The underlying summary data and `origin_summary_<timestamp>.json` additionally include fixation rates with 95% Wilson intervals and the exact two-sided McNemar p-value for paired discordant outcomes.
+`--ta-origin` also accepts `toxin-first`, `antitoxin-first` or `none` for single-run studies; `none` preserves all legacy presets. The final report prints fixed runs, exact vs near fixation, recruitment counts, mean fixation day, mean final prevalence, mean complete-complex frequency, mean functional-CI frequency and paired wins/losses. **Functional-CI frequency** counts only final carriers whose recruited complex still has both a functional toxin and a functional antitoxin; it therefore diverges from complete-complex frequency when CI genes pseudogenize (Martinez et al. 2020, msaa209). The underlying summary data and `origin_summary_<timestamp>.json` additionally include fixation rates with 95% Wilson intervals, mean functional-CI frequency and the exact two-sided McNemar p-value for paired discordant outcomes.
 
 ### Default paired study outcome
 
@@ -467,7 +491,7 @@ On the default 12-run study (`--seed` base 1, benefits 0.15 and 0.30, three pair
 | Toxin-first | 6 | 5 | 0 | 5 | 6 | 841.2 | 0.828 | 0.822 |
 | Antitoxin-first | 6 | 5 | 0 | 5 | 6 | 1088.0 | 0.829 | 0.728 |
 
-Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; more frequent fixation: **tie**. A shorter 800-day horizon heavily censors runs that are still climbing toward fixation, which is why the preset uses 1600 days.
+Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; more frequent fixation: **tie**. The printed summary also includes a functional-CI frequency column; with the origin preset's default CI-gene turnover rates at zero it equals the complete-complex frequency. A shorter 800-day horizon heavily censors runs that are still climbing toward fixation, which is why the preset uses 1600 days.
 
 ### Broad parameter sweep
 
@@ -508,6 +532,13 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 | `--recruits` | `0.005,0.02,0.05` | Comma-separated recruitment rates. |
 | `--migrations` | `0.15,0.5,1.0` | Comma-separated migration rates. |
 | `--prevalences` | `0.05,0.25` | Comma-separated initial prevalence values. |
+| `--ci-loss-rates` | `0.0` | Optional comma-separated `--ci-loss-rate` values (Martinez et al. 2020 cifB pseudogenization). |
+| `--antitoxin-loss-rates` | `0.0` | Optional comma-separated conditional `--antitoxin-loss-rate` values. |
+| `--lgt-rates` | `0.0` | Optional comma-separated intact-tandem `--lgt-rate` values. |
+| `--recombination-rates` | `0.0` | Optional comma-separated same-Type `--cif-recombination-rate` values. |
+| `--ci-models` | `ta` | Optional comma-separated `--ci-model` values (`ta`, `2x1`). |
+| `--toxin-enzymatic-activities` | `1.0` | Optional comma-separated `--toxin-enzymatic-activity` values (e.g. `1.0,0.4167` for a V875L-like DUB hypomorph; Beckmann et al. 2021). |
+| `--hypomorph-rates` | `0.0` | Optional comma-separated `--hypomorph-rate` values for single-mutation catalytic weakening. |
 | `--output` | `ta_origin_sweep_results.csv` | CSV output path. |
 | `--summary` | `<output stem>_summary.md` | Separate Markdown summary output path. |
 | `--limit` | 0 (disabled) | Internal debug limit on the number of jobs. |
@@ -525,14 +556,14 @@ python ta_origin_sweep.py --workers 16 --repeats 3 --output results/ta_origin_sw
 python ta_origin_sweep.py --benefits 0.15,0.30,0.45 --costs 0,0.05 --recruits 0.02,0.05 --migrations 1.0 --prevalences 0.01,0.02,0.05,0.10 --seeds 3 --days 1600 --output results/rare_sweep.csv
 ```
 
-CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, `recruit_rate`, `migration`, `p0`, `rc`, `stop_reason`, `sim_day`, `final_prevalence`, `fixed`, `exact_fixation`, `near_fixation`, `recruited`, `mean_fixation_day`, `mean_final_prevalence`, `complete_final_frequency`, `seconds`, `error`.
+CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, `recruit_rate`, `migration`, `p0`, `rc`, `stop_reason`, `sim_day`, `final_prevalence`, `fixed`, `exact_fixation`, `near_fixation`, `recruited`, `mean_fixation_day`, `mean_final_prevalence`, `complete_final_frequency`, `ci_loss_rate`, `antitoxin_loss_rate`, `lgt_rate`, `recombination_rate`, `ci_model`, `toxin_enzymatic_activity`, `hypomorph_rate`, `functional_ci_final_frequency`, `seconds`, `error`. The CI-turnover and CI-strength columns are singletons at their neutral defaults in the original broad sweep, so the 216-combination / 864-job grid is unchanged unless one of the new axes is supplied.
 
 `summarize_sweep_rows`, `format_sweep_summary` and `write_sweep_summary` build the separate Markdown summary. It includes:
 
-- **Overall results** per origin: runs, fixed, fixation rate with a 95% Wilson interval, exact/near fixation, eradication, day-limit stops, recruitment, mean fixation day, mean final prevalence and mean complete-complex frequency.
+- **Overall results** per origin: runs, fixed, fixation rate with a 95% Wilson interval, exact/near fixation, eradication, day-limit stops, recruitment, mean fixation day, mean final prevalence, mean complete-complex frequency and mean functional-CI frequency.
 - **Paired outcomes:** toxin-first only, antitoxin-first only, both fixed, neither fixed and the exact two-sided McNemar p-value.
-- **Per-parameter breakdowns** of the same counts, rates, paired outcomes and p-values for each benefit, cost, recruitment rate, migration rate and initial prevalence value.
-- **Per-combination results:** one row per parameter combination with both origins' fixed/runs, paired outcome counts and the more frequent fixer.
+- **Per-parameter breakdowns** of the same counts, rates, paired outcomes and p-values for each benefit, cost, recruitment rate, migration rate, initial prevalence and the optional CI-gene turnover/strength dimensions (CI loss rate, antitoxin loss rate, LGT rate, recombination rate, CI model, toxin enzymatic activity, hypomorph rate).
+- **Per-combination results:** one row per parameter combination with both origins' fixed/runs, paired outcome counts and the more frequent fixer, plus the CI-gene turnover/strength axis values when set.
 - Error counts and the number of combinations in which toxin-first, antitoxin-first or both origins fixed at least once.
 
 #### Interpreting the McNemar p-value
@@ -556,13 +587,108 @@ Each run writes `experiment_<timestamp>_<index>.json` (unless `--no-save`) conta
 
 - **Configuration:** `preset`, `scenarioParameters` (all resolved scalar and grid options in camelCase), `infectedMalesAtStart`, `infectedFemalesAtStart`, core ratio fields (`ciKillRate`, `ciRescueRate`, `relativeFecundity`, `maternalTransmissionRate`, `maternalLeakage`, `relativeSurvival`, `incompatibleHatchRate`), and Turelli analytical predictions (`predictedThreshold`, `predictedEquilibrium`).
 - **Run outcome:** `simulationLength`, `stopReason`, `fixationReachedDay`, `finalPopulationSize`, `strainSummary` (with final carriers and frequency per strain), `taOrigin`, `taOriginEffect`, `recruitmentEvents`, `recruitmentDay`, `secondaryContactDay`.
-- **Time series:** `infectionRatio`, `maleInfectionRatio`, `femaleInfectionRatio`, `reproductiveSuccessOverTime`, `averageRelativeFecundityOverTime`, `averageMaternalTransmissionOverTime`, `averageCiKillRateOverTime`, `averageCiRescueRateOverTime`, `averageRelativeSurvivalOverTime`, `strainFrequencyOverTime`, `coinfectionFrequencyOverTime`, `hostAntidoteFrequencyOverTime`, `localRelatednessOverTime` and `repertoireOverTime` (mean modules per strain, mean copies per strain, distinct toxin/antitoxin variants, mean density).
-- **Diagnostics:** `strainMetadata` (including `strainId`, `parentStrainId`, `origin`, primary `toxin`/`antitoxin`, `additionalToxinPairs`, `toxinPairs`, full per-module `modules`, `totalCopies`, `taPhase`, `taOriginHypothesis`, `bindingAffinity`, states, density, autophagy sensitivity, toxin localisation/activity and all quantitative traits), `localRelatedness` (mean), `effectiveFemalePopulationSize` (harmonic mean adult female census), event counters (`ciLossEvents`, `lgtEvents`, `horizontalTransferEvents`, `bottleneckEvents`, `repertoireEvents`), `lineageEvents`, `lineageTree`, `strainSummary`, `traitSummary`, `trendSummary`, `crossTypeStats`, `strainCrossTypeStats` and streamed `migrationPatterns`.
-- **Trend summary:** `trendSummary` reports days recorded, prevalence mean/std/min/max/final, CI-kill mean/std/final and autocorrelation-based oscillation-period estimates for prevalence and CI kill.
+- **Time series:** `infectionRatio`, `maleInfectionRatio`, `femaleInfectionRatio`, `reproductiveSuccessOverTime`, `averageRelativeFecundityOverTime`, `averageMaternalTransmissionOverTime`, `averageCiKillRateOverTime`, `averageEffectiveCiKillRateOverTime` (realized context-free CI strength including per-module activity, copy-number saturation and hypomorphs), `averageCiRescueRateOverTime`, `averageRelativeSurvivalOverTime`, `strainFrequencyOverTime`, `coinfectionFrequencyOverTime`, `hostAntidoteFrequencyOverTime`, `localRelatednessOverTime` and `repertoireOverTime` (mean modules per strain, mean copies per strain, distinct toxin/antitoxin variants, mean density and mean toxin activity).
+- **Diagnostics:** `strainMetadata` (including `strainId`, `parentStrainId`, `origin`, primary `toxin`/`antitoxin`, `additionalToxinPairs`, `toxinPairs`, full per-module `modules` with `type`, `mechanism` and `activity`, `totalCopies`, `taPhase`, `taOriginHypothesis`, `bindingAffinity`, states, density, autophagy sensitivity, toxin localisation/activity and all quantitative traits), `localRelatedness` (mean), `effectiveFemalePopulationSize` (harmonic mean adult female census), event counters (`ciLossEvents`, `lgtEvents`, `horizontalTransferEvents`, `bottleneckEvents`, `repertoireEvents` including `excision` and `hypomorph`), `cifLossOrder` (cifB-first vs cifA-first losses), `cifRepertoireSummary` (intact, rescue-only, orphan-toxin and pseudogene module counts, mean module activity and final functional-CI frequency), `lineageEvents`, `lineageTree`, `strainSummary`, `traitSummary` (includes `effectiveCiKillRate`), `trendSummary`, `crossTypeStats`, `strainCrossTypeStats` and streamed `migrationPatterns`. Origin-study records also report `functionalCiFinalFrequency` alongside `completeFinalFrequency`.
+- **Trend summary:** `trendSummary` reports days recorded, prevalence mean/std/min/max/final, baseline CI-kill mean/std/final, effective CI-kill mean/final and autocorrelation-based oscillation-period estimates for prevalence and CI kill.
 
-`--trend-csv` writes `day` plus `infection_ratio`, `average_ci_kill_rate`, `average_ci_rescue_rate`, `average_relative_fecundity`, `average_maternal_transmission`, `average_relative_survival`, `coinfection_frequency`, `host_antidote_frequency` and `local_relatedness` for every recorded day. `--trend-svg` writes a dependency-free standard-library SVG line graph of infection, CI kill, CI rescue, relative F and co-infection.
+`--trend-csv` writes `day` plus `infection_ratio`, `average_ci_kill_rate`, `average_effective_ci_kill_rate`, `average_ci_rescue_rate`, `average_relative_fecundity`, `average_maternal_transmission`, `average_relative_survival`, `coinfection_frequency`, `host_antidote_frequency` and `local_relatedness` for every recorded day. `--trend-svg` writes a dependency-free standard-library SVG line graph of infection, baseline/effective CI kill, CI rescue, relative F and co-infection.
 
 JSON `*Ratio` and `*Rate` fields are raw 0–1 fractions; the terminal prints percentages. `migrationPatterns` records one `(initial x, initial y, final x, final y)` entry per recorded death and is streamed to keep large logs memory-efficient.
+
+## Referenced papers and their contributions
+
+The model combines the population-genetic core of Fine (1978) and Turelli (1994) with extensions from later papers and project notes in [`background/`](./background). The main references and their contributions are listed below.
+
+### Fine (1978) and Turelli (1994): CI population-genetic core
+
+The population-genetic core follows the statistical models of Fine (1978) and Turelli (1994):
+
+- **Maternal transmission (Fine's d, Turelli's 1 − μ).** An infected female's eggs inherit *Wolbachia* independently with probability `d`; the fraction of uninfected "leaked" eggs is `μ = 1 − d`. Inheritance is sampled once per brood class.
+- **Relative fecundity (Fine's α, Turelli's F).** Infected females produce `F` times as many eggs as uninfected females of the same host quality. Host quality (`Insect.baseline_fecundity`) is kept separate from the bacterial effect so infection does not become heritable host fitness.
+- **CI induction (Fine's w, Turelli's 1 − H).** Sperm from an infected male `j` is incompatible with eggs that carry no matching rescue; the hatch probability of such a cross is `H_j = 1 − ci_kill_rate_j`.
+- **CI rescue and strain compatibility (Turelli's H_ij).** Infected eggs from female `i` fertilised by infected male `j` hatch with probability `1 − ci_kill_rate_j × (1 − rescue_success)`. `rescue_success` combines the female's `ci_rescue_rate` with the lock-and-key match between the male's toxin and the female's antitoxin. For a clonal strain the match is 1, so `H_ii = 1` as in Turelli's table 2.
+- **Relative survival (Fine's β).** Both infected and uninfected insects experience the same baseline age-specific mortality; an infected strain with `relative_survival = β` has its cumulative adult survival scaled by β relative to an uninfected insect (`Insect.age_up`).
+- **Population regulation and mating.** Carrying-capacity thinning defaults to neutral random culling (`--population-control random`) so it does not double-count fecundity selection; `--population-control fitness` keeps the highest-quality hosts instead. Mating defaults to random (`--mating-mode random`); a fitter-male tournament is an explicit alternative.
+- **Evolution is opt-in.** Mutation is disabled by default (`--mutation-rate 0`) so fixed-trait runs can be compared directly with the analytical recursions. A positive `--mutation-rate` enables mutation of the lock-and-key genes and quantitative traits.
+- **Fixation.** With imperfect maternal transmission the Fine/Turelli models predict a high stable equilibrium rather than exact 100% infection. A run stops when prevalence reaches `--fixation-threshold` for `--fixation-window` consecutive days and reports `fixation` for exact 100% or `near_fixation` otherwise.
+
+### Turelli, Katznelson & Ginsberg (2022)
+
+Turelli et al. (2022, PNAS) extend the core to multi-strain, condition-dependent and finite-population dynamics:
+
+- **Multi-strain co-infection.** A host can carry several *Wolbachia* strains. Each strain is transmitted maternally and independently, and a male expresses every carried strain's CI toxins. An egg rescues a male toxin if it carries a matching antitoxin or a host-captured CI antidote. Unmatched toxins combine multiplicatively across male strains, the multi-strain generalization of Turelli's (1994) compatibility table.
+- **CI locus architecture and loss.** Strains track functional, degraded and absent states for toxin and antitoxin loci; `--ci-loss-rate` degrades toxin loci, leaving non-CI descendants that may still rescue.
+- **Condition-dependent mutualism and fluctuating fitness.** Nutritional provisioning (`biotin_provisioning`) makes effective fecundity depend on local cell resources; `--fitness-cv` and `--seasonal-amplitude` add fluctuating selection. A non-CI strain with `F(1 − μ) > 1` can spread without CI.
+- **Context-dependent CI.** `--ci-age-decay-rate` and the temperature options modulate CI strength with male age and thermal context.
+- **Demography and spatial structure.** `--migration-rate`, `--bottleneck-period`/`--bottleneck-survival`, `--well-mixed` and exact founder counts cover wild versus colony demography and the finite-N Wright-Fisher model.
+- **Analytical helpers.** `turelli_equilibria` covers the no-CI mutualist equilibrium (Eq. 3), positive-F/no-CI spread, single-positive-root CI regimes and bistable CI thresholds/equilibria (Eqs. 2, 4–5); `turelli_establishment_probability` implements the finite-N binomial transition matrix (Eqs. 6–7). The interspecific clade-selection SIS equations (Eqs. 8–10) are documented in [Notes on model scope](#notes-on-model-scope) rather than mixed into the individual-level grid model.
+
+### Driscoll et al. (2020)
+
+Driscoll et al. (2020, PeerJ) on *Ctenocephalides felis* wCfeT/wCfeJ inform the host and multi-strain extensions:
+
+- **Host resistance and antidote repertoires.** A haploid host chromosomal antidote locus (`host_antidote`) can rescue matching CI toxins, modelling *C. felis* CinA/CidA-like antidote genes acquired laterally from *Wolbachia*. Hosts can hold a repertoire of captured antidotes (`--host-antidote-rate`, `--host-antidote-cost`).
+- **CI locus loss and lateral transfer.** `--lgt-rate` transfers toxin–antitoxin modules between co-infecting strains and captures a strain's toxin as a host antidote, matching the mobile-element view of CI loci and conversion between CI and non-CI lineages.
+- **Condition-dependent mutualism.** `--biotin-provisioning` models wCfeT's BOOM operon, which benefits hosts most in resource-poor cells.
+- **Tissue tropism and horizontal transmission.** `ovarian_tropism` scales maternal transmission, `somatic_tropism` scales CI induction, and `--horizontal-transmission-rate` lets somatic strains move between co-located hosts (ovarian wCfeT versus somatic wCfeJ).
+- **Demography.** `--bottleneck-period`/`--bottleneck-survival`, `--well-mixed` and founder counts model wild versus colony demography.
+
+### Rankin et al. (2012)
+
+Rankin et al. (2012, Proc. R. Soc. B) on the coevolution of toxin and antitoxin genes contribute:
+
+- **Host resistance and relatedness helpers.** `rankin_ta_invades`, `rankin_host_resistance_invades`, `rankin_antitoxin_first_invades` and `rankin_rock_paper_scissors_condition` encode the relatedness, segregation-loss and host-resistance inequalities; local relatedness diagnostics provide the local-`r` analogue.
+- **Toxin-first versus antitoxin-first origins.** `--ta-origin`, `--ta-origin-effect` and `--ta-recruit-rate` implement a solo-gene stage, direct environmental benefit/cost through the cell `amino_acids_to_analogues_ratio`, partner recruitment, and paired seeded comparisons of the two routes.
+- **Context dependence.** `--toxin-environment-effect` and `--antitoxin-environment-benefit` give the toxin and antitoxin their route-specific direct environmental effects.
+
+### Beckmann et al. (2023), Beckmann et al. (2022) and CI-architecture papers
+
+Beckmann et al. (2023) and the molecular-model reviews contribute:
+
+- **Lock-and-key complexity and multiple toxin pairs.** `--lock-key-bits` (default 4, range 1–8), `--toxin-pairs` (default 1, range 1–7) and `--binding-affinity` generalize the simple single-pair model; additional toxin–antitoxin modules follow the same compatibility logic as Turelli (1994) and the toxin–antitoxin operon model. Binding affinity mutates with `--mutation-rate`.
+- **Two-by-one CI model.** `--ci-model 2x1` requires both cifA and cifB for sterility while only cifA contributes rescue.
+- **Molecular efficiencies and evolution.** `--toxin-localization` and `--toxin-enzymatic-activity` are mutable toxin efficiency multipliers; localisation mutates faster and enzymatic activity slower than the default per-trait rate.
+- **Developmental routes.** Developmental curing and laboratory-only paternal transmission follow Turelli (1994).
+
+### Intra-lineage microevolution (2024), multicopy reconstruction (2023) and CidA–CidB structure (2022)
+
+"Intra-lineage microevolution of *Wolbachia* leads to the emergence of new cytoplasmic incompatibility patterns" (2024), "Nanopore sequencing of PCR products enables multicopy gene family reconstruction" (2023) and "Crystal Structures of *Wolbachia* CidA and CidB Reveal Determinants of Bacteria-induced Cytoplasmic Incompatibility and Rescue" (2022) motivate the repertoire architecture:
+
+- **Tandem repertoires, families and copies.** A strain carries a list of `CifModule` toxin–antitoxin tandems with per-locus states, copy number, `cid`/`cin` family and `cif_type`. `cid` tandems are amplified and polymorphic; `cin` tandems are monomorphic and protected from mutation, recombination or amplification. Extra copies raise toxin dosage with saturating returns.
+- **Recombination and rearrangement.** `--cif-recombination-rate` crosses toxin or antitoxin interfaces of homologous `cid` modules; `--module-duplication-rate` and `--module-deletion-rate` amplify or lose tandems.
+- **Spatial two-step route.** `--isolation-days` isolates west/east halves before secondary contact, reproducing local repertoire change followed by contact between diverged lines.
+- **Conditional loss and orphan toxins.** Toxins degrade first; an antitoxin can only be lost when its toxin is inert or another antitoxin still rescues the strain, and unrescued ("orphan") toxins cost fecundity (`--orphan-toxin-cost`).
+
+### Intracellular density and host autophagy (2021)
+
+"Intracellular Density of *Wolbachia* Is Mediated by Host Autophagy and the Bacterial Cytoplasmic Incompatibility Gene cifB in a Cell Type-Dependent Manner" (2021) contributes:
+
+- `--wolbachia-density` scales CI strength, the fecundity deviation from 1 and transmission fidelity.
+- Host autophagy lowers density in the male gonadal hub unless a functional CifB-like toxin evades it, while autophagy raises density in the female germline; strain sensitivity can make a strain insensitive (`--autophagy-sensitivity`).
+- `--host-autophagy`, `--autophagy-male-effect`, `--autophagy-female-effect` and `--cifb-autophagy-evasion` expose these cell-type effects.
+
+### Martinez et al. (2020): CI gene life and death
+
+"Life and Death of Selfish Genes: Comparative Genomics Reveals the Dynamic Evolution of Cytoplasmic Incompatibility" (Martinez, Klasson, Welch & Jiggins, Mol. Biol. Evol. 38:2–15, `msaa209`, [PDF](./background/papers/set_2/msaa209.pdf)) informs how cifA–cifB repertoires are gained and lost:
+
+- **cif Types and homologous recombination.** `CifModule.cif_type` records Type I–V (Type I = cid-like deubiquitinase, Types II–IV = cin-like PD-(D/E)XK nuclease, Type V = divergent mixed domains); `--module-types` assigns them to founder modules. `--cif-recombination-rate` only recombines `cid` modules of the same Type, matching the paper's 82/83 within-Type recombination events and absence of inter-Type recombination.
+- **cifB-first pseudogenization.** Toxin loci degrade independently per locus (`--ci-loss-rate`) and antitoxin loss (`--antitoxin-loss-rate`) remains conditional on an inert toxin or redundant rescue, capturing the paper's 27.8% cifB versus 12.1% cifA loss-of-function excess despite similar per-site mutation rates. `cifLossOrder` records cifB-first and cifA-first events.
+- **Pseudogene fate.** `--pseudogene-excision-rate` excises degraded modules while at least one module remains, matching the paper's inference that pseudogenes rarely persist. `cifRepertoireSummary` and `functionalCiFinalFrequency` distinguish intact complexes from lineages whose CI loci have degraded.
+- **Intact-pair horizontal transfer.** `--lgt-rate` transfers only functional toxin–antitoxin pairs (pseudogenized tandems are not used as a fallback), matching the paper's pervasive transfer of syntenic pairs and rarity of pseudogene transfer.
+- **Paralog number.** `--toxin-pairs` allows up to seven pairs, the maximum observed by Martinez et al. (2020).
+
+### Beckmann et al. (2021): CI-strength hypomorphs
+
+"A single mutation weakens symbiont-induced reproductive manipulation through reductions in deubiquitylation efficiency" (Beckmann, Van Vaerenberghe, Akwa & Cooper, PNAS 118:e2113271118, [PDF](./background/papers/set_2/beckmann-et-al-2021-a-single-mutation-weakens-symbiont-induced-reproductive-manipulation-through-reductions-in.pdf)) shows CI strength is quantitative and can be weakened by a single catalytic point mutation:
+
+- **Per-module catalytic activity.** `CifModule.activity` (default 1.0) multiplies that module's effective kill before copy-number saturation and can be initialised with `--module-activities`. The strain-level `toxin_enzymatic_activity` remains a global background multiplier.
+- **Single hypomorph mutation.** `--hypomorph-rate` gives each functional toxin locus an independent per-birth chance to multiply activity by `HYPOMORPH_ACTIVITY_FACTOR = 1/2.4`, calibrated to the wYak CidB V875L DUB-domain mutation that reduced K63 deubiquitylation efficiency ~2.4-fold and transgenic CI strength ~2.6-fold. Antitoxin rescue is unaffected.
+- **Dosage compensation versus truncation.** Higher copy number or density can partly restore a hypomorph's CI, matching the paper's boosted-expression result; `toxin_state="degraded"` represents a truncation/catalytic-null such as CidwMel(NTΔ) that cannot be rescued by overexpression but can still rescue other strains. `wyak-hypomorph` is a wYak-like preset.
+- **Effective-CI diagnostics.** `averageEffectiveCiKillRateOverTime`, `repertoireOverTime["meanToxinActivity"]`, `traitSummary` and trend CSV/SVG track realised module activity/CI strength as well as baseline `ci_kill_rate`.
+
+### Notes-driven refinements
+
+The project notes in [`background/notes/`](./background/notes) motivated additional model features: `--post-fixation-days` for post-fixation CI decay/cycling, `--trend-csv`/`--trend-svg` and the autocorrelation-based `trendSummary`; lineage parent links in `strainMetadata`, `lineageEvents` and `lineageTree`; per-strain/trait summaries; and life-history options `--max-clutches`, `--cooldown-jitter`, `--host-inheritance-noise` and `--host-survival-coupling`.
 
 ## Notes on model scope
 
@@ -570,19 +696,7 @@ JSON `*Ratio` and `*Rate` fields are raw 0–1 fractions; the terminal prints pe
 - Mutation is off by default (`--mutation-rate 0`) so fixed-trait runs can be compared directly with the analytical recursions. All repertoire, density, host-antidote and context options are neutral at their defaults, so the calibrated Fine/Turelli presets keep their calibrated dynamics (`--preset fine-commensal --seed 1` reaches near-fixation on day 201).
 - `--mating-mode random` and `--population-control random` are the neutral Fine/Turelli-compatible defaults; `tournament` and `fitness` are explicit alternatives.
 - Not modelled: scheduled infected-male releases for the Incompatible Insect Technique and human/vector (dengue) transmission compartments.
+- The CI-gene life-and-death processes follow Martinez et al. (2020, [msaa209.pdf](./background/papers/set_2/msaa209.pdf)): cif Types I–V, same-Type recombination, per-locus cifB-first pseudogenization, pseudogene excision and intact-pair LGT. Not modelled from that paper: cross-species/clade-level horizontal transfer between Wolbachia in different host species (the single-population model moves tandems only between co-infecting strains), protein-domain-specific structural evolution beyond the Type/mechanism tags and enzymatic-activity trait, host-order constraints on cif divergence, and whether multiple identical copies create new crossing types via dose effects (an open question in the paper).
+- CI-strength hypomorphs follow Beckmann et al. (2021, PNAS 118:e2113271118, [PDF](./background/papers/set_2/beckmann-et-al-2021-a-single-mutation-weakens-symbiont-induced-reproductive-manipulation-through-reductions-in.pdf)): a single hypomorphic mutation multiplies per-module catalytic activity by 1/2.4, calibrated to the CidB V875L DUB-domain mutation (~2.4-fold lower K63 deubiquitylation efficiency, ~2.6-fold weaker transgenic CI); copy number/density can partially compensate while `toxin_state="degraded"` represents a truncation/catalytic-null that cannot. Not modelled from that paper: separate K63/K48 substrate kinetics, amino-acid sequence/structural effects (e.g. the neutral H970Y variant is not tracked), host-genotype modulation of CI strength, and a separate transgene driver/expression-level trait (copy number and density proxy expression).
 
-The implementation, equations and paper/note references are documented in the module docstring and comments of [`simbiosis.py`](./simbiosis.py).
-
-## Next Steps
-
-1. Convert existing JavaScript-based web platform to a CLI Python script, as the JavaScript version is having serious performance issues on the web. A matrix of colored ■ characters should be displayed and updated in the command line to represent the simulation space. *(Implemented in [`simbiosis.py`](./simbiosis.py).)*
-
-2. Determine why the simulation is not consistently reaching fixation — while the toxin-antidote system should make infection advantageous (and eventually necessary) for successful host reproduction, and despite the fact that Simbiosis seems to model this system accurately, the infection typically does not take hold and become universal in the population, regardless of how the parameters are tuned. *(Resolved in [`simbiosis.py`](./simbiosis.py): the CI cross-type table, maternal transmission, survival, fecundity, population control and paper-derived presets now match Fine 1978 / Turelli 1994; the default `fine-commensal` preset reaches near-fixation.)*
-
-3. Read the papers in `background/papers/` and update the simulation to accurately reflect their findings. *(Implemented in [`simbiosis.py`](./simbiosis.py): Turelli et al. 2022 multi-strain/condition-dependent dynamics, CI loss/LGT, fluctuating F and finite-N helpers; Driscoll et al. 2020 wCfeT/wCfeJ co-infection, BOOM mutualism, host antidotes, tissue tropism and horizontal transfer; Rankin et al. 2012 host resistance and relatedness diagnostics. The interspecific clade-selection SIS equations are noted in the README rather than mixed into the individual-level grid.)*
-
-4. Implement the toxin-first and antitoxin-first hypotheses described in “The coevolution of toxin and antitoxin genes drives the dynamics of bacterial addiction complexes and intragenomic conflict” by Rankin *et al.*, then run a series of simulations allowing for both with a range of different parameters to determine which hypothesis is the more likely of the two (i.e., which origin more reliably causes the parasite to reach fixation in a population). *(Implemented in [`simbiosis.py`](./simbiosis.py): solo-origin phases, partner recruitment, paired seeded studies, `--ta-origin`, `--ta-origin-effect`, `--ta-recruit-rate` and the default `ta-origin` preset. The 864-run broad sweep found antitoxin-first fixed in 97/432 runs vs 77/432 for toxin-first, with paired wins 47–27 (McNemar p = 0.027), driven mainly by rare introductions; the default 12-run 1600-day study is a 5–5 tie. See “Broad parameter sweep” above for the full breakdown and caveats.)*
-
-5. Update `ta_origin_sweep.py` to run each combination of parameters multiple times. *(Implemented in [`ta_origin_sweep.py`](./ta_origin_sweep.py): each parameter combination runs over multiple paired trials via `--seeds` (alias `--repeats`), and every sweep job passes `REPEATS_PER_JOB = 3` repeats to `simbiosis.py`; CLI logging reports both job and simulation counts.)*
-
-6. Update `ta_origin_sweep.py` to summarize meaningful results in a separate output file for easy interpretation. *(Implemented in [`ta_origin_sweep.py`](./ta_origin_sweep.py): `summarize_sweep_rows`, `format_sweep_summary` and `write_sweep_summary` write `<output stem>_summary.md` by default (override with `--summary`) containing per-origin fixation rates with 95% Wilson intervals, paired outcomes, exact McNemar p-values, per-parameter breakdowns, per-combination results and error/combination highlights.)*
+The implementation, equations and paper/note references are documented in this README and in the comments of [`simbiosis.py`](./simbiosis.py).

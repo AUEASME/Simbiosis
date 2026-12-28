@@ -1,217 +1,9 @@
 #!/usr/bin/env python3
 """Simbiosis CLI: agent-based *Wolbachia*/mosquito simulation.
 
-The simulation started as a port of ``world/js/main.js``.  The CLI display
-renders each grid cell as a coloured "■" character (using the same red/blue/
-white infection colouring as the web canvas), with a second environment map
-shown beside it.
-
-Model alignment with Fine (1978) and Turelli (1994)
----------------------------------------------------
-The population-genetic core now follows the statistical models in
-``background/papers/fine1978.pdf`` and ``background/papers/turelli1994.pdf``:
-
-* **Maternal transmission (Fine's d, Turelli's 1 - mu).**  An infected female's
-  eggs inherit *Wolbachia* independently with probability ``d``.  The fraction
-  of uninfected "leaked" eggs is ``mu = 1 - d``.  Inheritance is sampled once
-  per brood class rather than being applied twice in two different methods.
-* **Relative fecundity (Fine's alpha, Turelli's F).**  Infected females produce
-  ``F`` times as many eggs as uninfected females of the same host quality.
-  Host quality (``Insect.baseline_fecundity``) is kept separate from the
-  bacterial effect so that infection does not become heritable host fitness.
-* **CI induction (Fine's w, Turelli's 1 - H).**  Sperm from an infected male
-  ``j`` is incompatible with eggs that carry no matching rescue.  The hatch
-  probability of such a cross is ``H_j = 1 - ci_kill_rate_j``.
-* **CI rescue and strain compatibility (Turelli's H_ij).**  Infected eggs from
-  female ``i`` fertilised by infected male ``j`` hatch with probability
-  ``1 - ci_kill_rate_j * (1 - rescue_success)``.  ``rescue_success`` combines
-  the female's ``ci_rescue_rate`` with the lock-and-key match between the
-  male's toxin and the female's antitoxin.  For a clonal strain the match is
-  exactly 1, so ``H_ii = 1`` as in Turelli's table 2.
-* **Relative survival (Fine's beta).**  Both infected and uninfected insects
-  experience the same baseline age-specific mortality.  An infected strain
-  with ``relative_survival = beta`` has its cumulative adult survival scaled
-  by ``beta`` relative to an uninfected insect (see ``Insect.age_up``).
-* **Population regulation and mating.**  Carrying-capacity thinning defaults
-  to neutral random culling (``--population-control random``) so that it does
-  not double-count fecundity selection; ``--population-control fitness`` is
-  available as an explicit alternative and keeps the *highest*-quality hosts.
-  Mating defaults to random (``--mating-mode random``) as in Fine/Turelli;
-  sexual selection by a fitter-male tournament can be enabled explicitly.
-* **Evolution is opt-in.**  Mutation is disabled by default
-  (``--mutation-rate 0``) so fixed traits can be compared directly with the
-  analytical recursions.  Passing a positive ``--mutation-rate`` enables
-  mutation of the lock-and-key genes and quantitative traits.
-* **Fixation.**  With imperfect maternal transmission the Turelli/Fine models
-  predict a high stable equilibrium rather than exact 100% infection.  The
-  simulation therefore stops when prevalence reaches ``--fixation-threshold``
-  for ``--fixation-window`` consecutive days and reports ``fixation`` for
-  exact 100% or ``near_fixation`` otherwise.
-
-Real-world extensions (Next Step 3)
------------------------------------
-The single-strain Fine/Turelli core above is extended with findings from
-Turelli, Katznelson & Ginsberg (2022, PNAS; ``background/papers/turelli-et-al-2022-...pdf``),
-Driscoll et al. (2020, PeerJ; ``background/papers/peerj-10646.pdf``) and
-Rankin et al. (2012, Proc. R. Soc. B; ``background/papers/rspb20120942.pdf``):
-
-* **Multi-strain co-infection.**  A host can carry several *Wolbachia*
-  strains.  Each strain is transmitted maternally and independently and a
-  male expresses the CI toxins of every strain he carries.  An egg rescues a
-  male toxin if it carries a matching antitoxin or expresses a host-captured
-  CI antidote.  Unmatched toxins combine multiplicatively across male strains,
-  the multi-strain generalization of Turelli's (1994) compatibility table.
-* **Host resistance / antidotes.**  A haploid host chromosomal antidote locus
-  (``host_antidote``) can rescue matching CI toxins.  This models the
-  *C. felis* CinA/CidA-like antidote genes acquired laterally from *Wolbachia*
-  (Driscoll et al. 2020) and the host-resistance / rock-paper-scissors cycling
-  analysed by Rankin et al. (2012).  Carrying an antidote has an optional
-  fecundity cost (``--host-antidote-cost``).
-* **CI locus architecture, loss and lateral transfer.**  Strains track
-  functional, degraded and absent states for toxin and antitoxin loci.
-  ``--ci-loss-rate`` degrades the toxin locus (a non-CI descendant that may
-  still rescue, as in Turelli et al. 2022), while ``--lgt-rate`` transfers
-  toxin-antitoxin modules between co-infecting strains and captures a
-  strain's toxin as a host antidote, matching the mobile-element view of
-  Driscoll et al. (2020) and the conversion between CI and non-CI lineages in
-  Turelli et al. (2022).
-* **Condition-dependent mutualism and fluctuating fitness.**  Nutritional
-  provisioning (``biotin_provisioning``; Driscoll's wCfeT BOOM operon) makes
-  effective fecundity depend on local cell resources, and ``--fitness-cv`` /
-  ``--seasonal-amplitude`` add the fluctuating selection analysed by Turelli
-  et al. (2022).  A non-CI strain with F(1 - mu) > 1 spreads without CI.
-* **Tissue tropism, horizontal transmission and context-dependent CI.**
-  ``ovarian_tropism`` scales maternal transmission, ``somatic_tropism`` scales
-  CI and ``--horizontal-transmission-rate`` allows somatic strains to move
-  between co-located hosts (Driscoll's ovarian wCfeT vs somatic wCfeJ).
-  ``--ci-age-decay-rate`` and the temperature options modulate CI strength
-  (Turelli et al. 2022).
-* **Demography and spatial structure.**  ``--migration-rate``,
-  ``--bottleneck-period``/``--bottleneck-survival``, ``--well-mixed`` and
-  exact founder counts cover wild vs colony demography (Driscoll et al. 2020)
-  and the finite-N Wright-Fisher model of Turelli et al. (2022).
-  ``turelli_establishment_probability`` implements the binomial transition
-  matrix of Turelli et al. (2022) Eqs. 6-7.
-* **Analytical helpers.**  ``turelli_equilibria`` now covers the no-CI
-  mutualist equilibrium (Turelli et al. 2022 Eq. 3), positive-F/no-CI spread
-  and single-positive-root CI regimes; ``rankin_*`` helpers encode the
-  relatedness and host-resistance inequalities of Rankin et al. (2012).
-  The interspecific clade-selection SIS equations (Turelli et al. 2022
-  Eqs. 8-10) are discussed in the README rather than mixed into the
-  individual-level grid model.
-
-Notes follow-up: fixation curves, binding complexity, lineage and life history
-------------------------------------------------------------------------------
-The proposals in ``background/notes/`` that are still relevant to the Python
-model are implemented here (the original JavaScript-era review comments that
-were already resolved are intentionally not repeated):
-
-* **Fixation curves and post-fixation dynamics.**  ``--post-fixation-days N``
-  keeps the run recording for N days after the fixation criterion is met so
-  CI loss/mutation can reveal post-fixation collapse or cycles.  This answers
-  background/notes/2024-08-08.md ("CI rates should go down ... oscillating
-  pattern?") and the 2026-08-04 short-term task ("can we replicate fixation
-  in population?").  ``--trend-csv`` / ``--trend-svg`` write dependency-free
-  prevalence/CI/trait trends (standard-library SVG), and ``trendSummary``
-  reports mean/std/peak prevalence and a simple autocorrelation-based
-  oscillation-period estimate.
-* **Lock-and-key binding complexity and multiple toxin pairs.**
-  ``--lock-key-bits`` (default 4, up to 8), ``--toxin-pairs`` (default 1, up
-  to 6) and ``--binding-affinity`` (default 1.0) generalize the four-bit
-  single-pair model.  Additional toxin-antitoxin modules follow the same
-  compatibility logic as Turelli (1994) and the toxin-antitoxin operon model
-  of Beckmann et al. (2023); binding affinity represents the binding-quality
-  parameter requested in background/notes/2024-08-08.md and mutates with
-  ``--mutation-rate``.  The 2026-08-04 short-term task ("mutate CI factor
-  binding ... impacts on fixation curve") can sweep all three parameters
-  together with comma-separated CLI values.
-* **Lineage and mutation statistics.**  Every new lineage records its parent
-  and origin (founder, mutation, CI loss, LGT) in ``strainMetadata`` and
-  ``lineageEvents``; ``lineageTree`` nests these parent links (requested in
-  background/notes/2026_01_20.md), while ``strainSummary`` and
-  ``traitSummary`` report final frequencies and mean/std/min/max/final trait
-  statistics.
-* **Life-history realism and cleanup.**  ``--max-clutches`` (default 3 for
-  new scenarios; legacy Fine/Turelli presets set 0 = uncapped to preserve the
-  published calibration), ``--cooldown-jitter``, ``--host-inheritance-noise``
-  and ``--host-survival-coupling`` address background/notes/2026_03_31.md.
-  The unused legacy ``Insect.mate`` / ``MapCell.gravity`` fields were removed,
-  and the README explains mosquito movement/diffusion and ratio-vs-percentage
-  conventions.
-
-Paper-note follow-up: CITA repertoires, density and CI architecture
--------------------------------------------------------------------
-The summaries in ``background/papers/notes/`` motivated a more complete model
-of the toxin-antidote (CITA) system itself.  Everything below is neutral at
-its default, so the calibrated Fine/Turelli presets are unchanged:
-
-* **Repertoire architecture (Phase 1).**  A strain carries a list of
-  ``CifModule`` toxin-antitoxin *tandems* with per-locus states, copy number
-  and family instead of one flat pair: cid-like tandems are amplified and
-  polymorphic, cin-like tandems monomorphic ("Intra-lineage microevolution of
-  Wolbachia leads to the emergence of new cytoplasmic incompatibility
-  patterns", 2024; "Nanopore sequencing of PCR products enables multicopy
-  gene family reconstruction", 2023).  Copies raise toxin dosage;
-  ``--cif-recombination-rate`` crosses toxin or antitoxin interfaces of two
-  variants (2024; "Crystal Structures of Wolbachia CidA and CidB ...", 2022),
-  ``--module-duplication-rate`` / ``--module-deletion-rate`` amplify or lose
-  tandems, and ``--isolation-days`` reproduces the paper's two-step route
-  (local repertoire change, then secondary contact).
-* **Conditional loss and host repertoires (Phase 2).**  Toxins degrade first;
-  an antitoxin can only be lost when its toxin is inert or another antitoxin
-  still rescues it, and unrescued ("orphan") toxins cost fecundity (2024
-  Discussion; Turelli 1994).  Hosts can hold a repertoire of captured
-  antidotes (Driscoll et al. 2020), and LGT moves whole tandems.
-* **Density and cell-type regulation (Phase 3).**  ``--wolbachia-density``
-  scales CI strength, the fecundity effect and transmission fidelity (Turelli
-  1994); host autophagy lowers density in the male hub, CifB counteracts it
-  and autophagy raises it in the female germline, with strain-specific
-  sensitivity ("Intracellular Density of Wolbachia Is Mediated by Host
-  Autophagy and the Bacterial Cytoplasmic Incompatibility Gene cifB ...",
-  2021).
-* **CI architecture and life cycle (Phase 4).**  ``--ci-model 2x1`` needs both
-  cifA and cifB for sterility while only cifA rescues (Beckmann et al. 2023;
-  "From Wolbachia genomics to phenotype ...", 2022); toxin localisation and
-  enzymatic activity are mutable efficiencies with fast and slow evolution
-  (Beckmann et al. 2023); developmental curing and laboratory paternal
-  transmission follow Turelli (1994); ``--toxin-environment-effect`` and
-  ``--antitoxin-environment-benefit`` give Rankin et al.'s (2012) toxin-first
-  and antitoxin-first context dependence using the map's
-  ``amino_acids_to_analogues_ratio`` field.
-
-Toxin-first / antitoxin-first origins (Next Step 4)
----------------------------------------------------
-Rankin et al. (2012) propose that the TA "chicken-and-egg" problem is solved
-when one component first provides a direct environmental benefit.  The
-simulation now implements the two routes explicitly rather than assuming
-every founder already carries a complete pair:
-
-* **Solo stage.**  A toxin-first founder starts with a functional toxin and
-  no antitoxin; an antitoxin-first founder starts with a functional antitoxin
-  and no toxin (``Wolbachia.ta_phase``).  Both use the same baseline cost and
-  benefit amplitude.  The direct effect uses the cell's
-  ``amino_acids_to_analogues_ratio``: a toxin helps in amino-acid-rich cells
-  and harms in analogue-rich cells, whereas an antitoxin helps in analogue-rich
-  cells.  Until recruitment, the lineage does not induce CI and an orphan
-  toxin incurs no self-incompatibility penalty; it is not yet a CI operon.
-* **Recruitment.**  ``--ta-recruit-rate`` gives each infected birth a chance
-  to acquire the missing cognate partner.  A successful event makes the
-  complex self-compatible, switches on normal CI and records a lineage event
-  (``recruit_antitoxin`` or ``recruit_toxin``).  The original gene's direct
-  environmental effect continues after completion.
-* **Paired comparison.**  ``--ta-origin {toxin-first,antitoxin-first,both}``
-  selects a route; ``both`` is the default in the ``ta-origin`` preset and is
-  run by the default command.  ``--ta-origin-effect`` supplies one or more
-  benefit values (default 0.15 and 0.30).  Each paired trial uses the same
-  seed, terrain and initial population for both hypotheses and reports the
-  counts that reached threshold fixation, exact vs near fixation, recruitment
-  and paired wins.  The primary study parameters in the preset are calibrated
-  by the pilot runs: survival 1.0, maternal transmission 0.999, recruitment
-  0.02 per infected birth, migration 1.0, 18x18 world, 1600-day limit and
-  three paired seeds at each of two benefit strengths (12 runs).  Lower
-  survival/transmission or very rare recruitment made the pilot degenerate;
-  a broad 864-run sweep also showed that 800 days censored many high-prevalence
-  runs, so the default horizon is 1600 days.
+The model's population-genetic core, extensions and the papers they are
+based on are documented in README.md under "Referenced papers and their
+contributions".
 """
 
 from __future__ import annotations
@@ -231,7 +23,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 # ---------------------------------------------------------------------------
-# Simulation parameters (mirrors the globals at the top of world/js/main.js)
+# Simulation parameters
 # ---------------------------------------------------------------------------
 
 DEFAULT_WIDTH = 36
@@ -255,9 +47,33 @@ MAX_RELATIVE_SURVIVAL = 2.0
 DEFAULT_LOCK_KEY_BITS = 4
 MAX_LOCK_KEY_BITS = 8
 DEFAULT_TOXIN_PAIRS = 1
-MAX_TOXIN_PAIRS = 6
+# Martinez et al. (2020, "Life and Death of Selfish Genes", MBE 38:2-15)
+# found up to seven syntenic cifA-cifB pairs in one Wolbachia genome.
+MAX_TOXIN_PAIRS = 7
 DEFAULT_BINDING_AFFINITY = 1.0
 MAX_BINDING_AFFINITY = 2.0
+
+# cif phylogeny Types I-V (Martinez et al. 2020): Type I is the cid-like
+# deubiquitinase clade, Types II-IV are cin-like PD-(D/E)XK nucleases and
+# Type V is a divergent assemblage with mixed accessory domains.
+CIF_TYPES = ("I", "II", "III", "IV", "V")
+_CIF_TYPE_MECHANISMS = {
+    "I": "deubiquitinase",
+    "II": "nuclease",
+    "III": "nuclease",
+    "IV": "nuclease",
+    "V": "diverse",
+}
+
+# Beckmann et al. (2021, PNAS 118:e2113271118, "A single mutation weakens
+# symbiont-induced reproductive manipulation through reductions in
+# deubiquitylation efficiency") showed that the naturally occurring wYak
+# CidB V875L mutation in the DUB domain reduces K63-linked deubiquitylation
+# efficiency 2.4-fold and transgenic CI strength ~2.6-fold.  A single
+# hypomorphic mutation event multiplies a module's catalytic activity by
+# 1/2.4; unlike a truncation/catalytic-null (toxin_state="degraded"), a
+# hypomorph can be partly compensated by higher copy number or density.
+HYPOMORPH_ACTIVITY_FACTOR = 1.0 / 2.4
 
 # Life-history defaults requested in background/notes/2026_03_31.md.  The
 # note suggests most mosquitoes produce only one or two clutches with a
@@ -315,19 +131,25 @@ class _Opt(NamedTuple):
 
     name: str
     default: object
-    low: float | None  # inclusive bounds; None for choice options
+    low: float | None  # inclusive bounds; None when unbounded/not numeric
     high: float | None
     help: str
     choices: tuple | None = None
+    # Parser/coercion kind ("float", "int", "str", "flag"); inferred from the
+    # default when omitted.  scientific=False marks CLI/runtime-only options
+    # that are not written to scenarioParameters or passed to ExperimentParams.
+    kind: str | None = None
+    scientific: bool = True
 
 
 NATURE_OPTIONS: tuple[_Opt, ...] = (
     # --- Phase 1: repertoire architecture (copy number, recombination) ----
     _Opt("cif_recombination_rate", 0.0, 0.0, 1.0,
-         "Per-birth probability of recombination between homologous cid "
-         "modules, creating chimeric toxin or antitoxin interfaces "
-         "(Intra-lineage microevolution 2024; Crystal structures 2022; "
-         "Nanopore multicopy 2023)."),
+         "Per-birth probability of recombination between cid modules of the "
+         "same cif Type, creating chimeric toxin or antitoxin interfaces. "
+         "Martinez et al. (2020) found recombination was largely restricted "
+         "to closely related homologs (82/83 events within the same Type); "
+         "Intra-lineage microevolution 2024; Crystal structures 2022."),
     _Opt("module_duplication_rate", 0.0, 0.0, 1.0,
          "Per-birth probability of amplifying one toxin-antitoxin tandem "
          "(raises toxin dosage; Intra-lineage microevolution 2024)."),
@@ -343,11 +165,23 @@ NATURE_OPTIONS: tuple[_Opt, ...] = (
     _Opt("antitoxin_loss_rate", 0.0, 0.0, 1.0,
          "Per-birth probability of losing a cidA-like antitoxin; only allowed "
          "once its toxin is inactive or another antitoxin still rescues it "
-         "(Intra-lineage microevolution 2024, Discussion)."),
+         "(Martinez et al. 2020 cifB-first pseudogenization; Intra-lineage "
+         "microevolution 2024, Discussion)."),
+    _Opt("pseudogene_excision_rate", 0.0, 0.0, 1.0,
+         "Per-birth probability of excising one degraded (pseudogenized) "
+         "module while at least one module remains. Martinez et al. (2020) "
+         "found pseudogenes rarely persist, consistent with prophage "
+         "excision; default 0 preserves previous behaviour."),
     _Opt("orphan_toxin_cost", 0.5, 0.0, 1.0,
          "Fecundity cost per unrescued (orphan) active toxin module: "
          "self-incompatibility/host toxicity (Intra-lineage microevolution "
          "2024; Turelli 1994)."),
+    _Opt("hypomorph_rate", 0.0, 0.0, 1.0,
+         "Per-locus, per-birth probability that a functional toxin module "
+         "acquires a single hypomorphic catalytic mutation reducing its "
+         "activity by "
+         f"{1.0 / HYPOMORPH_ACTIVITY_FACTOR:.1f}-fold (Beckmann et al. 2021 "
+         "V875L DUB hypomorph; default 0)."),
     # --- Phase 3: intracellular density and cell-type regulation ----------
     _Opt("wolbachia_density", 1.0, MIN_DENSITY, MAX_DENSITY,
          "Relative intracellular Wolbachia density; scales CI strength, the "
@@ -378,8 +212,9 @@ NATURE_OPTIONS: tuple[_Opt, ...] = (
          "Probability-like efficiency of toxin nuclear localisation/secretion "
          "signals (fast-evolving; Beckmann et al. 2023)."),
     _Opt("toxin_enzymatic_activity", 1.0, 0.0, 1.0,
-         "Toxin enzymatic (DUB/nuclease) activity multiplier (slowest to "
-         "evolve; Beckmann et al. 2023; Wolbachia density/autophagy 2021)."),
+         "Strain-level toxin enzymatic (DUB/nuclease) activity multiplier; "
+         "a V875L-like DUB hypomorph is ~1/2.4 (Beckmann et al. 2021, PNAS "
+         "118:e2113271118; Beckmann et al. 2023)."),
     _Opt("developmental_curing_rate", 0.0, 0.0, 1.0,
          "Probability an infected offspring is cured during development "
          "(Turelli 1994, citing Turelli et al. 1992)."),
@@ -400,6 +235,178 @@ NATURE_OPTIONS: tuple[_Opt, ...] = (
     _Opt("isolation_days", 0, 0, 100000,
          "Isolate west/east halves for this many days, then allow secondary "
          "contact (Intra-lineage microevolution 2024 two-step emergence)."),
+)
+
+# Every remaining scalar CLI/preset option.  Parser flags, preset resolution,
+# validation, scenarioParameters and ExperimentParams construction all read
+# this table (plus NATURE_OPTIONS above), so options are declared once.
+SCALAR_OPTIONS: tuple[_Opt, ...] = NATURE_OPTIONS + (
+    # --- Real-world traits and demography (explicit ExperimentParams args) --
+    _Opt("biotin_provisioning", 0.0, 0.0, 5.0,
+         "Nutritional provisioning benefit (Driscoll et al. 2020 wCfeT "
+         "BOOM operon); larger effect in resource-poor cells. Default from preset."),
+    _Opt("metabolic_cost", 0.0, 0.0, 5.0,
+         "Metabolic cost subtracted from infected-female fecundity. Default from preset."),
+    _Opt("ovarian_tropism", 1.0, 0.0, 1.0,
+         "Ovarian tropism scaling maternal transmission (Driscoll et al. 2020)."),
+    _Opt("somatic_tropism", 1.0, 0.0, 1.0,
+         "Somatic tropism scaling CI induction and horizontal transfer "
+         "(Driscoll et al. 2020)."),
+    _Opt("toxin_state", "functional", None, None,
+         "CI toxin locus state (Turelli et al. 2022 CI loss; Driscoll et al. 2020).",
+         choices=("functional", "degraded", "absent")),
+    _Opt("antitoxin_state", "functional", None, None,
+         "CI antitoxin locus state.",
+         choices=("functional", "degraded", "absent")),
+    _Opt("ci_loss_rate", 0.0, 0.0, 1.0,
+         "Per-locus, per-birth probability a functional toxin (cifB-like) "
+         "gene degrades (Turelli et al. 2022; Martinez et al. 2020)."),
+    _Opt("lgt_rate", 0.0, 0.0, 1.0,
+         "Per-day lateral gene transfer rate between co-infecting strains "
+         "and host antidote capture; tandem transfer requires an intact "
+         "functional toxin-antitoxin pair (Driscoll et al. 2020; Martinez "
+         "et al. 2020)."),
+    _Opt("horizontal_transmission_rate", 0.0, 0.0, 1.0,
+         "Per-day host-to-host horizontal transmission rate for somatic-tropic "
+         "strains (Driscoll et al. 2020)."),
+    _Opt("ci_age_decay_rate", 0.0, 0.0, 1.0,
+         "Per-day CI decay after male maturity (Turelli et al. 2022)."),
+    _Opt("temperature", 25.0, None, None,
+         "Mean temperature for context-dependent CI (default 25 C)."),
+    _Opt("temperature_amplitude", 0.0, None, None,
+         "Seasonal temperature amplitude for context-dependent CI."),
+    _Opt("temperature_period", 365.0, None, None,
+         "Seasonal temperature period in days (default 365)."),
+    _Opt("ci_temperature_sensitivity", 0.0, 0.0, None,
+         "Fractional CI change per 10 C deviation from 25 C (Turelli et al. 2022)."),
+    _Opt("fitness_cv", 0.0, 0.0, None,
+         "Coefficient of variation for daily lognormal F fluctuations "
+         "(Turelli et al. 2022 use ~0.4)."),
+    _Opt("seasonal_amplitude", 0.0, 0.0, None,
+         "Amplitude of seasonal F modulation (0 disables)."),
+    _Opt("seasonal_period", 365.0, None, None,
+         "Seasonal period in days (default 365)."),
+    _Opt("host_antidote_rate", 0.0, 0.0, 1.0,
+         "Fraction of founders carrying a host chromosomal CI antidote "
+         "(Driscoll et al. 2020; Rankin et al. 2012)."),
+    _Opt("host_antidote_cost", 0.0, 0.0, 1.0,
+         "Fecundity cost of carrying a host antidote (Rankin et al. 2012 cost c/y_c)."),
+    _Opt("founder_strain_count", 1, 1, None,
+         "Number of distinct Wolbachia founder strains seeded (co-infection scenarios)."),
+    _Opt("toxin_pairs", DEFAULT_TOXIN_PAIRS, 1, MAX_TOXIN_PAIRS,
+         "Number of toxin-antitoxin pairs per strain "
+         f"(1-{MAX_TOXIN_PAIRS}, default {DEFAULT_TOXIN_PAIRS}; "
+         "background/notes/2026_01_20.md; Martinez et al. 2020 found up "
+         "to seven syntenic cifA-cifB pairs per genome)."),
+    _Opt("max_clutches", DEFAULT_MAX_CLUTCHES, 0, None,
+         "Maximum broods per female (default "
+         f"{DEFAULT_MAX_CLUTCHES}; 0 disables the cap; "
+         "background/notes/2026_03_31.md)."),
+    _Opt("cooldown_jitter", DEFAULT_COOLDOWN_JITTER, 0, None,
+         "Maximum +/- days of random jitter added to the 4-day brood "
+         f"cooldown (default {DEFAULT_COOLDOWN_JITTER})."),
+    _Opt("host_inheritance_noise", DEFAULT_HOST_INHERITANCE_NOISE, 0.0, 1.0,
+         "Uniform +/- noise added to midparent host-quality inheritance "
+         f"(default {DEFAULT_HOST_INHERITANCE_NOISE:g}; "
+         "background/notes/2026_03_31.md)."),
+    _Opt("host_survival_coupling", DEFAULT_HOST_SURVIVAL_COUPLING, 0.0, 1.0,
+         "0-1 coupling of host baseline quality to adult survival "
+         f"(default {DEFAULT_HOST_SURVIVAL_COUPLING:g})."),
+    _Opt("post_fixation_days", DEFAULT_POST_FIXATION_DAYS, 0, None,
+         "Continue recording for this many days after fixation/near-fixation "
+         f"is detected (default {DEFAULT_POST_FIXATION_DAYS}; "
+         "background/notes/2024-08-08.md)."),
+    _Opt("migration_rate", 1.0, 0.0, 1.0,
+         "Probability an insect performs its daily movement pass (default 1.0)."),
+    _Opt("bottleneck_period", 0, 0, None,
+         "Days between colony bottlenecks (0 disables; Driscoll et al. 2020 colony contrast)."),
+    _Opt("bottleneck_survival", 1.0, 0.0, 1.0,
+         "Fraction of each cell surviving a bottleneck (0-1)."),
+    _Opt("well_mixed", False, None, None,
+         "Use one global mating pool and global carrying capacity "
+         "(Turelli et al. 2022 finite-N comparison).",
+         kind="flag"),
+    _Opt("infected_male_count", None, 0, None,
+         "Exact number of initially infected males instead of "
+         "--infected-males fraction.",
+         kind="int"),
+    _Opt("infected_female_count", None, 0, None,
+         "Exact number of initially infected females (e.g. 1 for a "
+         "single-founder introduction).",
+         kind="int"),
+    # --- Runtime/CLI-only options (resolved from CLI/preset or defaults) ----
+    _Opt("days", DEFAULT_DAYS, 0, None,
+         "Maximum number of simulated days (default: preset value, "
+         f"otherwise {DEFAULT_DAYS}).",
+         scientific=False),
+    _Opt("repeats", 1, 1, None,
+         "Number of times to run each parameter combination; in a paired "
+         "origin study this is the number of paired seeds per benefit "
+         "level (default: preset value, otherwise 1).",
+         scientific=False),
+    _Opt("seed", None, None, None,
+         "Optional random seed for reproducible runs.",
+         kind="int", scientific=False),
+    _Opt("width", DEFAULT_WIDTH, 1, None,
+         "World width in cells (default: preset value, otherwise "
+         f"{DEFAULT_WIDTH}).",
+         scientific=False),
+    _Opt("height", DEFAULT_HEIGHT, 1, None,
+         "World height in cells (default: preset value, otherwise "
+         f"{DEFAULT_HEIGHT}).",
+         scientific=False),
+    _Opt("carrying_capacity", DEFAULT_CARRYING_CAPACITY, 1, None,
+         "Insects per cell (default: preset value, otherwise "
+         f"{DEFAULT_CARRYING_CAPACITY}).",
+         scientific=False),
+    _Opt("display", "auto", None, None,
+         "Display the coloured ■ grid: auto = live in-place animation in a "
+         "terminal and a final snapshot when redirected, always = same as "
+         "auto, never = no grid. Default comes from --preset (paired "
+         "origin studies always use compact output).",
+         choices=("auto", "always", "never"), scientific=False),
+    _Opt("ta_origin", "none", None, None,
+         "Toxin-first / antitoxin-first origin mode (Rankin et al. 2012). "
+         "'both' runs a paired study and prints which hypothesis fixed "
+         "more often; 'none' disables the origin stage. Default comes "
+         "from --preset (ta-origin defaults to 'both').",
+         choices=("none", "toxin-first", "antitoxin-first", "both"),
+         scientific=False),
+    _Opt("mating_mode", "random", None, None,
+         "Mate choice: random (Fine/Turelli default) or baseline-fitness tournament.",
+         choices=("random", "tournament"), scientific=False),
+    _Opt("population_control", "random", None, None,
+         "Carrying-capacity thinning: random neutral culling (default, used "
+         "for comparison with analytical models) or keep highest "
+         "baseline-fitness hosts.",
+         choices=("random", "fitness"), scientific=False),
+    _Opt("fixation_threshold", DEFAULT_FIXATION_THRESHOLD, None, None,
+         "Prevalence (0-1] counted as fixation/near-fixation "
+         f"(default: {DEFAULT_FIXATION_THRESHOLD}).",
+         scientific=False),
+    _Opt("fixation_window", DEFAULT_FIXATION_WINDOW, None, None,
+         "Consecutive days prevalence must stay at/above "
+         "--fixation-threshold before stopping "
+         f"(default: {DEFAULT_FIXATION_WINDOW}).",
+         scientific=False),
+    _Opt("delay", 0.1, 0.0, None,
+         "Seconds to wait between live frames (default: 0.1).",
+         scientific=False),
+    _Opt("output_dir", ".", None, None,
+         "Directory for experiment_*.json output files (default: current directory).",
+         kind="str", scientific=False),
+    _Opt("terrain_file", None, None, None,
+         "Optional JSON matrix of terrain ('grass', 'water', 'mountain' or "
+         "colour names). Default: generate a random terrain map.",
+         kind="str", scientific=False),
+    _Opt("trend_csv", None, None, None,
+         "Optional CSV path for prevalence/CI/trait trends. Use {index} "
+         "for multi-experiment grids (otherwise an index suffix is added).",
+         kind="str", scientific=False),
+    _Opt("trend_svg", None, None, None,
+         "Optional SVG path for a dependency-free fixation-curve graph. "
+         "Use {index} for multi-experiment grids.",
+         kind="str", scientific=False),
 )
 
 # Mutable strain traits as (attribute, lower bound, upper bound, relative
@@ -559,6 +566,60 @@ PRESETS: dict[str, dict[str, object]] = {
         "ci_loss_rate": 0.0002,
         "isolation_days": 60,
     },
+    # Martinez et al. (2020, "Life and Death of Selfish Genes", MBE 38:2-15)
+    # show that cif genes are gained by horizontal transfer, pseudogenized
+    # repeatedly (cifB before cifA) and then lost unless other fitness
+    # benefits maintain the infection.  This scenario starts with an
+    # amplified two-family repertoire (cid Type I + cin Type IV), observes
+    # post-fixation decay for 120 days, and enables the turnover processes
+    # measured in the paper: loss, excision, recombination and LGT.
+    "cif-turnover": {
+        "ci_kill_rate": 0.9,
+        "ci_rescue_rate": 1.0,
+        "relative_fecundity": 0.95,
+        "maternal_transmission_rate": 0.99,
+        "relative_survival": 0.95,
+        "max_clutches": 3,
+        "metabolic_cost": 0.02,
+        "toxin_pairs": 2,
+        "cin_modules": 1,
+        "module_copies": 2,
+        "lock_key_bits": 6,
+        "mutation_rate": 0.0005,
+        "ci_loss_rate": 0.0005,
+        "antitoxin_loss_rate": 0.001,
+        "pseudogene_excision_rate": 0.001,
+        "cif_recombination_rate": 0.001,
+        "lgt_rate": 0.001,
+        "post_fixation_days": 120,
+        "width": 18,
+        "height": 18,
+        "carrying_capacity": 32,
+        "days": 600,
+        "display": "never",
+    },
+    # Beckmann et al. (2021, PNAS 118:e2113271118): wYak-like weak CI from a
+    # single CidB DUB-domain hypomorph (V875L, activity ~1/2.4) plus a Type IV
+    # cin tandem whose toxin is transgenically inactive (activity 0) while its
+    # antitoxin rescue remains intact.  With ci_kill_rate 0.56 (wild-type
+    # hatch 0.44) the cid hypomorph gives hatch ~0.765, matching the ~77%
+    # hatch reported for CidwMel(V-L) under the weak NGT driver; raising copy
+    # number or density restores stronger CI (as with the MTD driver).
+    "wyak-hypomorph": {
+        "ci_kill_rate": 0.56,
+        "ci_rescue_rate": 1.0,
+        "relative_fecundity": 1.0,
+        "maternal_transmission_rate": 0.99,
+        "relative_survival": 0.95,
+        "max_clutches": 3,
+        "metabolic_cost": 0.02,
+        "toxin_pairs": 2,
+        "cin_modules": 1,
+        "module_types": ["I", "IV"],
+        "module_activities": [HYPOMORPH_ACTIVITY_FACTOR, 0.0],
+        "lock_key_bits": 6,
+        "display": "never",
+    },
     # Toxin-first / antitoxin-first origin comparison (Rankin et al. 2012,
     # "The coevolution of toxin and antitoxin genes drives the dynamics of
     # bacterial addiction complexes and intragenomic conflict").  A lone
@@ -671,12 +732,12 @@ def _environment_temperature(cell: "MapCell", day: int, params: "ExperimentParam
     when enabled, a seasonal sine wave plus a static cell microclimate
     (reusing MapCell's existing nitrogen field) modulates the kill rate.
     """
-    base = getattr(params, "temperature", 25.0)
-    amplitude = getattr(params, "temperature_amplitude", 0.0)
+    base = params.temperature
+    amplitude = params.temperature_amplitude
     if amplitude == 0.0:
         return base
-    period = max(1.0, getattr(params, "temperature_period", 365.0))
-    microclimate = (getattr(cell, "nitrogen_in_environment", 0.5) - 0.5) * 2.0
+    period = max(1.0, params.temperature_period)
+    microclimate = (cell.nitrogen_in_environment - 0.5) * 2.0
     return base + amplitude * (
         math.sin(2.0 * math.pi * day / period) + 0.5 * microclimate
     )
@@ -1317,9 +1378,37 @@ class CifModule:
     ``family``
         ``"cid"`` (amplified, polymorphic) or ``"cin"`` (always monomorphic in
         wPip, 2024); cin modules never mutate, recombine or amplify.
+
+    ``cif_type``
+        Phylogenetic Type I-V of the tandem (Martinez et al. 2020, "Life and
+        Death of Selfish Genes", MBE 38:2-15).  Type I is the cid-like
+        deubiquitinase clade, Types II-IV are the conserved cin-like
+        PD-(D/E)XK nuclease clade, and Type V is a divergent assemblage with
+        diverse accessory domains.  Recombination is restricted to modules of
+        the same Type because the paper found 82/83 recombination events
+        within a Type and none between Types.
+
+    ``activity``
+        Per-module catalytic efficiency, default 1.0.  A single hypomorphic
+        mutation in the toxin catalytic domain multiplies this by
+        ``HYPOMORPH_ACTIVITY_FACTOR`` (~1/2.4), calibrated to the CidB V875L
+        DUB-domain mutation that reduced deubiquitylation efficiency ~2.4-fold
+        and transgenic CI strength ~2.6-fold (Beckmann et al. 2021, PNAS
+        118:e2113271118).  Unlike a degraded/truncated toxin, a hypomorph can
+        be partly compensated by higher copy number or density; rescue via its
+        antitoxin is unaffected.
     """
 
-    __slots__ = ("toxin", "antitoxin", "toxin_state", "antitoxin_state", "copies", "family")
+    __slots__ = (
+        "toxin",
+        "antitoxin",
+        "toxin_state",
+        "antitoxin_state",
+        "copies",
+        "family",
+        "cif_type",
+        "activity",
+    )
 
     def __init__(
         self,
@@ -1329,13 +1418,24 @@ class CifModule:
         antitoxin_state: str = "functional",
         copies: int = 1,
         family: str = "cid",
+        cif_type: str = "I",
+        activity: float = 1.0,
     ) -> None:
+        if cif_type not in CIF_TYPES:
+            raise ValueError(f"cif_type must be one of {', '.join(CIF_TYPES)}.")
         self.toxin = [] if toxin is None else toxin
         self.antitoxin = [] if antitoxin is None else antitoxin
         self.toxin_state = toxin_state
         self.antitoxin_state = antitoxin_state
         self.copies = copies
         self.family = family
+        self.cif_type = cif_type
+        self.activity = _clamp(float(activity), 0.0, 1.0)
+
+    @property
+    def mechanism(self) -> str:
+        """Catalytic mechanism inferred from the cif Type (Martinez 2020)."""
+        return _CIF_TYPE_MECHANISMS.get(self.cif_type, "diverse")
 
     def copy(self) -> "CifModule":
         return CifModule(
@@ -1345,6 +1445,8 @@ class CifModule:
             self.antitoxin_state,
             self.copies,
             self.family,
+            self.cif_type,
+            self.activity,
         )
 
     def describe(self) -> dict:
@@ -1356,6 +1458,9 @@ class CifModule:
             "antitoxinState": self.antitoxin_state,
             "copies": self.copies,
             "family": self.family,
+            "type": self.cif_type,
+            "mechanism": self.mechanism,
+            "activity": self.activity,
         }
 
 
@@ -1391,8 +1496,10 @@ class Wolbachia:
 
     ``modules`` (``toxin`` / ``antitoxin`` / ``additional_pairs`` views)
         The strain's CI repertoire: a list of :class:`CifModule` tandems
-        (``--toxin-pairs`` of them, up to six as noted in background/notes/
-        2026_01_20.md and Beckmann et al. 2023).  ``toxin``, ``antitoxin``,
+        (``--toxin-pairs`` of them, up to seven: background/notes/
+        2026_01_20.md; Martinez et al. 2020, "Life and Death of Selfish
+        Genes", MBE 38:2-15 found up to seven syntenic cifA-cifB pairs;
+        Beckmann et al. 2023).  ``toxin``, ``antitoxin``,
         ``toxin_state`` and ``antitoxin_state`` are properties that view the
         *primary* (first) module so single-pair code and tests keep working;
         ``additional_pairs`` views the remaining modules as ``(toxin,
@@ -1563,21 +1670,38 @@ class Wolbachia:
         # self-compatibility (H_ii = 1); two different strains get a
         # fractional compatibility equal to the proportion of matching
         # specificity bits.  The default four-bit single module consumes
-        # exactly the same RNG calls as the original model.
-        bits = max(1, int(getattr(params, "lock_key_bits", DEFAULT_LOCK_KEY_BITS)))
+        # exactly the same RNG calls as the single-pair model.
+        bits = max(1, int(params.lock_key_bits))
         pair_count = max(
-            1, int(getattr(params, "toxin_pairs", DEFAULT_TOXIN_PAIRS))
+            1, int(params.toxin_pairs)
         )
         # The last ``cin_modules`` tandems are monomorphic cin-like modules;
         # the rest are amplified, polymorphic cid-like modules (wPip, 2024).
         cin_count = min(pair_count, int(params.cin_modules))
         initial_copies = max(1, int(params.module_copies))
-        toxin_state = getattr(params, "toxin_state", "functional")
-        antitoxin_state = getattr(params, "antitoxin_state", "functional")
+        toxin_state = params.toxin_state
+        antitoxin_state = params.antitoxin_state
+        # Optional per-module cif Types I-V; unspecified modules default to
+        # Type I (cid) or Type IV (cin), matching the cid/cin Type I vs II-IV
+        # split of Martinez et al. (2020).
+        explicit_types = _parse_cif_type_list(params.module_types)
+        explicit_activities = _parse_module_activities(
+            params.module_activities
+        )
         self.modules = []
         for index in range(pair_count):
             toxin = [_randbit() for _ in range(bits)]
             is_cin = index >= pair_count - cin_count
+            cif_type = (
+                explicit_types[index]
+                if index < len(explicit_types)
+                else ("IV" if is_cin else "I")
+            )
+            activity = (
+                explicit_activities[index]
+                if index < len(explicit_activities)
+                else 1.0
+            )
             self.modules.append(
                 CifModule(
                     toxin,
@@ -1586,10 +1710,12 @@ class Wolbachia:
                     antitoxin_state,
                     1 if is_cin else initial_copies,
                     "cin" if is_cin else "cid",
+                    cif_type,
+                    activity,
                 )
             )
         self.binding_affinity = float(
-            getattr(params, "binding_affinity", DEFAULT_BINDING_AFFINITY)
+            params.binding_affinity
         )
         self.density = float(params.wolbachia_density)
         self.autophagy_sensitivity = float(params.autophagy_sensitivity)
@@ -1606,15 +1732,15 @@ class Wolbachia:
         self.relative_survival = params.relative_survival
         self.ci_kill_rate = params.ci_kill_rate
         self.ci_rescue_rate = params.ci_rescue_rate
-        self.biotin_provisioning = getattr(params, "biotin_provisioning", 0.0)
-        self.metabolic_cost = getattr(params, "metabolic_cost", 0.0)
-        self.ovarian_tropism = getattr(params, "ovarian_tropism", 1.0)
-        self.somatic_tropism = getattr(params, "somatic_tropism", 1.0)
+        self.biotin_provisioning = params.biotin_provisioning
+        self.metabolic_cost = params.metabolic_cost
+        self.ovarian_tropism = params.ovarian_tropism
+        self.somatic_tropism = params.somatic_tropism
 
         # Origin-stage setup for the Rankin et al. (2012) comparison.  This
         # runs only when the caller explicitly selected a solo hypothesis;
         # ordinary presets ask for "none" and therefore keep a complete pair.
-        hypothesis = getattr(params, "ta_origin_hypothesis", "none")
+        hypothesis = params.ta_origin_hypothesis
         self.ta_origin_hypothesis = hypothesis
         self.ta_phase = "complex"
         if hypothesis == "toxin-first":
@@ -1715,18 +1841,39 @@ class Wolbachia:
         rapid loss of a cidA variant was tolerated because the repertoire
         still rescued the strain's own cidB.  So loss is allowed when the
         module's toxin is inert, or when another functional antitoxin in the
-        repertoire still matches the toxin completely.
+        repertoire still matches the toxin completely.  An antitoxin that is
+        still the best rescue for another functional toxin in the strain cannot
+        be lost either (Martinez et al. 2020: cifA loss is counterselected
+        while a cognate cifB remains functional).
         """
         if module.antitoxin_state != "functional":
             return False
-        if module.toxin_state != "functional":
-            return True
-        return any(
+        if module.toxin_state == "functional" and not any(
             other is not module
             and other.antitoxin_state == "functional"
             and _bit_match_fraction(module.toxin, other.antitoxin) >= 1.0
             for other in self.modules
-        )
+        ):
+            return False
+        remaining = [
+            other
+            for other in self.modules
+            if other is not module and other.antitoxin_state == "functional"
+        ]
+        for other in self.modules:
+            if other is module or other.toxin_state != "functional":
+                continue
+            before = _bit_match_fraction(other.toxin, module.antitoxin)
+            after = max(
+                (
+                    _bit_match_fraction(other.toxin, candidate.antitoxin)
+                    for candidate in remaining
+                ),
+                default=0.0,
+            )
+            if after < before:
+                return False
+        return True
 
     def tissue_density(self, sex: int, params: "ExperimentParams") -> float:
         """Relative intracellular density in the male hub or female germline.
@@ -1799,8 +1946,8 @@ class Wolbachia:
         resource = _clamp(
             0.5
             * (
-                getattr(cell, "nitrogen_in_environment", 0.5)
-                + getattr(cell, "amino_acids_to_analogues_ratio", 0.5)
+                cell.nitrogen_in_environment
+                + cell.amino_acids_to_analogues_ratio
             ),
             0.0,
             1.0,
@@ -1808,7 +1955,7 @@ class Wolbachia:
         deviation = getattr(self, "relative_fecundity", 1.0) - 1.0
         deviation -= getattr(self, "metabolic_cost", 0.0)
         deviation += getattr(self, "biotin_provisioning", 0.0) * (1.0 - resource)
-        ratio = getattr(cell, "amino_acids_to_analogues_ratio", 0.5)
+        ratio = cell.amino_acids_to_analogues_ratio
         if self.has_functional_toxin():
             deviation += params.toxin_environment_effect * (2.0 * ratio - 1.0)
         if self.has_functional_antitoxin():
@@ -1832,9 +1979,10 @@ class Wolbachia:
         host/Wolbachia genotype, temperature and male age.  It also scales
         with male-hub density (Turelli 1994: severity correlates with
         intrahost density; 2021 autophagy paper) and with the toxin's
-        localisation and enzymatic efficiency (Beckmann et al. 2023).
-        Whether a *module* can act is decided per module in
-        ``Insect.reproduce``; defaults leave the Fine/Turelli preset values
+        localisation and enzymatic efficiency (Beckmann et al. 2021, PNAS
+        118:e2113271118; Beckmann et al. 2023).  Per-module catalytic
+        `activity` (hypomorphs) is applied on top of this strain-level rate in
+        ``Insect.reproduce``; defaults leave the Fine/Turelli presets
         unchanged.
         """
         if not self.ci_is_active():
@@ -1843,17 +1991,50 @@ class Wolbachia:
         kill *= _clamp(getattr(self, "somatic_tropism", 1.0), 0.0, 1.0)
         kill *= self.toxin_localization * self.toxin_enzymatic_activity
         kill *= self.tissue_density(1, params)
-        decay = getattr(params, "ci_age_decay_rate", 0.0)
+        decay = params.ci_age_decay_rate
         if decay > 0.0 and male is not None:
             age_days = max(0, getattr(male, "age", 0) - 14)
             kill *= max(0.0, 1.0 - decay * age_days)
-        sensitivity = getattr(params, "ci_temperature_sensitivity", 0.0)
+        sensitivity = params.ci_temperature_sensitivity
         if sensitivity > 0.0:
             temperature = _environment_temperature(cell, day, params)
             kill *= _clamp(
                 1.0 + sensitivity * (temperature - 25.0) / 10.0, 0.0, 1.0
             )
         return _clamp(kill, 0.0, 1.0)
+
+    def intrinsic_ci_strength(self, params: "ExperimentParams") -> float:
+        """Context-free realized CI strength of this strain's module repertoire.
+
+        Mirrors the module kill calculation in ``Insect.reproduce`` (including
+        per-module hypomorph activity, copy-number saturation and 2x1 gating)
+        while omitting male-age and temperature/cell context.  Used for trend
+        diagnostics so hypomorphic weakening is visible (Beckmann et al.
+        2021, PNAS 118:e2113271118).
+        """
+        if not self.ci_is_active():
+            return 0.0
+        kill = _clamp(getattr(self, "ci_kill_rate", 0.0), 0.0, 1.0)
+        kill *= _clamp(getattr(self, "somatic_tropism", 1.0), 0.0, 1.0)
+        kill *= self.toxin_localization * self.toxin_enzymatic_activity
+        kill *= self.tissue_density(1, params)
+        survival = 1.0
+        for module in self.modules:
+            if module.toxin_state != "functional":
+                continue
+            if (
+                params.ci_model == "2x1"
+                and module.antitoxin_state != "functional"
+            ):
+                continue
+            effective_kill = _clamp(
+                kill * _clamp(module.activity, 0.0, 1.0), 0.0, 1.0
+            )
+            if effective_kill <= 0.0:
+                continue
+            module_kill = 1.0 - (1.0 - effective_kill) ** module.copies
+            survival *= 1.0 - module_kill
+        return _clamp(1.0 - survival, 0.0, 1.0)
 
     def binary_fission(
         self,
@@ -1866,29 +2047,96 @@ class Wolbachia:
         """Return a clonal daughter strain, optionally mutated or rearranged.
 
         ``mutation_rate`` is the per-trait per-birth mutation probability.
-        ``ci_loss_rate`` degrades one functional toxin locus (Turelli et al.
-        2022: CI-causing lineages regularly lose CI and leave non-CI
-        descendants that may still rescue).  When ``params`` is given its
-        repertoire rates also apply (all default to 0 and then consume no RNG):
+        ``ci_loss_rate`` is a per-locus, per-birth probability that each
+        functional toxin (cifB-like) gene degrades to a non-CI state; when a
+        strain has several functional toxin modules each locus gets an
+        independent draw, matching the similar per-site loss-of-function
+        rates reported by Martinez et al. (2020, "Life and Death of Selfish
+        Genes", MBE 38:2-15), while a single-module strain still consumes one
+        RNG draw and keeps the previous seeded behaviour.  Degradation leaves
+        the antitoxin (rescue) side intact, so a non-CI descendant can still
+        rescue (Turelli et al. 2022; Driscoll et al. 2020).  When ``params``
+        is given its repertoire rates also apply (all default to 0 and then
+        consume no RNG):
 
         * ``antitoxin_loss_rate`` - lose a cidA-like antitoxin, only when the
-          toxin is inert or another antitoxin still rescues it;
-        * ``cif_recombination_rate`` - recombine two homologous cid modules,
-          producing a chimeric toxin or antitoxin interface;
+          toxin is inert or another antitoxin still rescues the strain;
+        * ``hypomorph_rate`` - per-locus probability that a functional toxin
+          module acquires a single catalytic hypomorph mutation reducing its
+          activity by ~2.4-fold (Beckmann et al. 2021, PNAS 118:e2113271118);
+        * ``pseudogene_excision_rate`` - excise one degraded module, modelling
+          the rapid elimination of pseudogenes via prophage excision or
+          lineage extinction inferred by Martinez et al. (2020);
+        * ``cif_recombination_rate`` - recombine two cid modules of the same
+          cif Type (I-V), producing a chimeric toxin or antitoxin interface;
         * ``module_duplication_rate`` / ``module_deletion_rate`` - amplify or
           lose a tandem or a copy of it;
         * ``ta_recruit_rate`` - complete a solo-origin lineage by recruiting
           the missing cognate partner (Rankin et al. 2012).
 
-        All four repertoire processes follow "Intra-lineage microevolution of Wolbachia leads to the
-        emergence of new cytoplasmic incompatibility patterns" (2024), where
-        CI evolved in < 4 years through cidA loss and recombination; copy
-        number variation and amplification follow the 2023 "Nanopore
-        sequencing ... multicopy gene family reconstruction" abstract.  When a
-        lineage changes it gets a new ``strain_id`` and records its parent for
-        the JSON diagnostics.  Existing calls with only ``mutation_rate`` keep
-        the original RNG sequence so seeded single-strain runs stay comparable.
+        The repertoire processes follow Martinez et al. (2020) and
+        "Intra-lineage microevolution of Wolbachia leads to the emergence of
+        new cytoplasmic incompatibility patterns" (2024), where CI evolved in
+        < 4 years through cidA loss and recombination; copy number variation
+        and amplification follow the 2023 "Nanopore sequencing ... multicopy
+        gene family reconstruction" abstract.  When a lineage changes it gets
+        a new ``strain_id`` and records its parent for the JSON diagnostics.
+        Existing calls with only ``mutation_rate`` keep the original RNG
+        sequence so seeded single-strain runs stay comparable.
         """
+        clone = self._clone_for_fission()
+        antitoxin_loss_rate = params.antitoxin_loss_rate if params else 0.0
+        hypomorph_rate = params.hypomorph_rate if params else 0.0
+        excision_rate = params.pseudogene_excision_rate if params else 0.0
+        recombination_rate = params.cif_recombination_rate if params else 0.0
+        duplication_rate = params.module_duplication_rate if params else 0.0
+        deletion_rate = params.module_deletion_rate if params else 0.0
+        recruit_rate = (
+            params.ta_recruit_rate
+            if params is not None
+            and clone.ta_phase in ("toxin-only", "antitoxin-only")
+            else 0.0
+        )
+
+        # Fast path: fully clonal birth, avoids consuming RNG calls in the
+        # default deterministic Fine/Turelli runs.  A completed or legacy
+        # strain also skips recruitment so setting the option for a study
+        # cannot perturb unrelated lineages.
+        if (
+            mutation_rate <= 0.0
+            and ci_loss_rate <= 0.0
+            and antitoxin_loss_rate <= 0.0
+            and hypomorph_rate <= 0.0
+            and excision_rate <= 0.0
+            and recombination_rate <= 0.0
+            and duplication_rate <= 0.0
+            and deletion_rate <= 0.0
+            and recruit_rate <= 0.0
+        ):
+            return clone
+
+        events: list[str] = []
+        self._mutate_clone(clone, mutation_rate, experiment, events)
+        self._apply_ci_loss(clone, ci_loss_rate, experiment, events)
+        self._apply_hypomorphs(clone, hypomorph_rate, events)
+        self._apply_repertoire_changes(
+            clone,
+            antitoxin_loss_rate,
+            recombination_rate,
+            duplication_rate,
+            deletion_rate,
+            excision_rate,
+            experiment,
+            events,
+        )
+        recruited_event = self._apply_recruitment(clone, recruit_rate, events)
+        self._record_fission_lineage(
+            clone, events, recruited_event, experiment, day
+        )
+        return clone
+
+    def _clone_for_fission(self) -> "Wolbachia":
+        """Copy all heritable strain traits and modules without RNG draws."""
         clone = Wolbachia.__new__(Wolbachia)
         clone.modules = [module.copy() for module in self.modules]
         clone.binding_affinity = getattr(
@@ -1913,64 +2161,63 @@ class Wolbachia:
         )
         clone.strain_id = getattr(self, "strain_id", 0)
         clone.parent_strain_id = getattr(self, "parent_strain_id", None)
+        return clone
 
-        antitoxin_loss_rate = params.antitoxin_loss_rate if params else 0.0
-        recombination_rate = params.cif_recombination_rate if params else 0.0
-        duplication_rate = params.module_duplication_rate if params else 0.0
-        deletion_rate = params.module_deletion_rate if params else 0.0
-        recruit_rate = (
-            params.ta_recruit_rate
-            if params is not None
-            and clone.ta_phase in ("toxin-only", "antitoxin-only")
-            else 0.0
-        )
-
-        # Fast path: fully clonal birth, avoids consuming RNG calls in the
-        # default deterministic Fine/Turelli runs.  A completed or legacy
-        # strain also skips recruitment so setting the option for a study
-        # cannot perturb unrelated lineages.
-        if (
-            mutation_rate <= 0.0
-            and ci_loss_rate <= 0.0
-            and antitoxin_loss_rate <= 0.0
-            and recombination_rate <= 0.0
-            and duplication_rate <= 0.0
-            and deletion_rate <= 0.0
-            and recruit_rate <= 0.0
-        ):
-            return clone
-
-        events: list[str] = []
-        # Polymorphic (cid-like) modules; cin-like modules are monomorphic
-        # and never mutate, recombine or amplify (wPip, 2024).
+    def _mutate_clone(
+        self,
+        clone: "Wolbachia",
+        mutation_rate: float,
+        experiment: "Experiment | None",
+        events: list[str],
+    ) -> None:
+        """Apply specificity and quantitative-trait mutation in RNG order."""
+        if mutation_rate <= 0.0:
+            return
+        # Polymorphic (cid-like) modules; cin-like modules are monomorphic and
+        # never mutate, recombine or amplify (wPip, 2024).
         cid_modules = [m for m in clone.modules if m.family != "cin"]
 
-        if mutation_rate > 0.0:
-            # 1. Specificity module: flip one shared bit so the module stays
-            #    cognate with itself but changes its compatibility score with
-            #    other strains.  Single-module strains keep the historical RNG
-            #    order exactly.  Mutating one copy of an amplified tandem
-            #    splits it into a diverging variant, so repertoires expand by
-            #    amplification followed by diversification (2024).
-            if _rand() < mutation_rate and cid_modules:
-                if len(cid_modules) > 1:
-                    module = cid_modules[int(_rand() * len(cid_modules))]
-                else:
-                    module = cid_modules[0]
-                if module.copies > 1 and len(clone.modules) < MAX_MODULES:
-                    module.copies -= 1
-                    module = module.copy()
-                    module.copies = 1
-                    clone.modules.append(module)
-                bit_index = int(_rand() * len(module.toxin))
-                module.toxin[bit_index] ^= 1
-                module.antitoxin[bit_index] ^= 1
-                events.append("mutation")
+        # 1. Specificity module: flip one shared bit so the module stays
+        #    cognate with itself but changes its compatibility score with
+        #    other strains.  Single-module strains keep the historical RNG
+        #    order exactly.  Mutating one copy of an amplified tandem splits
+        #    it into a diverging variant, so repertoires expand by
+        #    amplification followed by diversification (2024).
+        if _rand() < mutation_rate and cid_modules:
+            if len(cid_modules) > 1:
+                module = cid_modules[int(_rand() * len(cid_modules))]
+            else:
+                module = cid_modules[0]
+            if module.copies > 1 and len(clone.modules) < MAX_MODULES:
+                module.copies -= 1
+                module = module.copy()
+                module.copies = 1
+                clone.modules.append(module)
+            bit_index = int(_rand() * len(module.toxin))
+            module.toxin[bit_index] ^= 1
+            module.antitoxin[bit_index] ^= 1
+            events.append("mutation")
 
-            # 2. Quantitative traits, in the historical RNG order so existing
-            #    seeded tests and runs are unchanged.
-            mutated_trait = False
-            for attr, low, high, weight in _CORE_MUTABLE_TRAITS:
+        # 2. Quantitative traits, in the historical RNG order so existing
+        #    seeded tests and runs are unchanged.
+        mutated_trait = False
+        for attr, low, high, weight in _CORE_MUTABLE_TRAITS:
+            if _rand() < min(1.0, mutation_rate * weight):
+                setattr(
+                    clone,
+                    attr,
+                    _trait_mutation(getattr(clone, attr), 0.05, low, high),
+                )
+                mutated_trait = True
+
+        # 3. Real-world traits mutate only during actual simulation births
+        #    (experiment is supplied), preserving the legacy unit-test RNG
+        #    sequence when binary_fission is called alone.  Localisation
+        #    signals mutate fastest and enzymatic activity slowest (Beckmann
+        #    et al. 2023); density trades CI strength against fecundity
+        #    (Turelli 1994).
+        if experiment is not None:
+            for attr, low, high, weight in _SIMULATION_MUTABLE_TRAITS:
                 if _rand() < min(1.0, mutation_rate * weight):
                     setattr(
                         clone,
@@ -1978,58 +2225,106 @@ class Wolbachia:
                         _trait_mutation(getattr(clone, attr), 0.05, low, high),
                     )
                     mutated_trait = True
+        if mutated_trait and "mutation" not in events:
+            events.append("mutation")
 
-            # 3. Real-world traits mutate only during actual simulation
-            #    births (experiment is supplied), preserving the legacy
-            #    unit-test RNG sequence when binary_fission is called alone.
-            #    Localisation signals mutate fastest and enzymatic activity
-            #    slowest (Beckmann et al. 2023); density trades CI strength
-            #    against fecundity (Turelli 1994).
-            if experiment is not None:
-                for attr, low, high, weight in _SIMULATION_MUTABLE_TRAITS:
-                    if _rand() < min(1.0, mutation_rate * weight):
-                        setattr(
-                            clone,
-                            attr,
-                            _trait_mutation(getattr(clone, attr), 0.05, low, high),
-                        )
-                        mutated_trait = True
-            if mutated_trait and "mutation" not in events:
-                events.append("mutation")
-
-        # Discrete CI loss: one functional toxin degrades; the antitoxin
-        # (rescue) side remains, so a non-CI descendant can still rescue
-        # (Turelli et al. 2022; Driscoll et al. 2020 degraded WO prophage
-        # regions; 2024: toxins degrade first because that is neutral for
-        # maternally transmitted Wolbachia).  The strain only stops inducing
-        # CI altogether once its last functional toxin is gone.
-        if ci_loss_rate > 0.0:
-            functional = [m for m in clone.modules if m.toxin_state == "functional"]
-            if functional and _rand() < ci_loss_rate:
-                if len(functional) > 1:
-                    module = functional[int(_rand() * len(functional))]
-                else:
-                    module = functional[0]
+    def _apply_ci_loss(
+        self,
+        clone: "Wolbachia",
+        ci_loss_rate: float,
+        experiment: "Experiment | None",
+        events: list[str],
+    ) -> None:
+        """Degrade functional toxin loci independently (Martinez 2020)."""
+        if ci_loss_rate <= 0.0:
+            return
+        # Discrete CI loss: each functional toxin locus degrades independently
+        # with per-locus probability ``ci_loss_rate``; the antitoxin (rescue)
+        # side remains, so a non-CI descendant can still rescue (Turelli et
+        # al. 2022; Driscoll et al. 2020 degraded WO prophage regions;
+        # Martinez et al. 2020: cifB pseudogenizes first because that is
+        # neutral for maternally transmitted Wolbachia, and per-site
+        # loss-of-function rates are similar for cifA and cifB).  The strain
+        # only stops inducing CI altogether once its last functional toxin is
+        # gone.  With one module this consumes exactly one RNG draw, matching
+        # the previous seeded behaviour.
+        functional = [m for m in clone.modules if m.toxin_state == "functional"]
+        for module in functional:
+            if _rand() < ci_loss_rate:
                 module.toxin_state = "degraded"
-                if not clone.has_functional_toxin():
-                    clone.ci_kill_rate = 0.0
                 events.append("ci_loss")
                 if experiment is not None:
                     experiment.ci_loss_events += 1
+                    if module.antitoxin_state == "functional":
+                        experiment.cif_loss_order["cifB_first"] += 1
+        if functional and not clone.has_functional_toxin():
+            clone.ci_kill_rate = 0.0
 
+    def _apply_hypomorphs(
+        self,
+        clone: "Wolbachia",
+        hypomorph_rate: float,
+        events: list[str],
+    ) -> None:
+        """Apply single catalytic hypomorph mutations (Beckmann 2021)."""
+        if hypomorph_rate <= 0.0:
+            return
+        # Single hypomorphic catalytic mutation (Beckmann et al. 2021, PNAS
+        # 118:e2113271118): one point mutation such as the wYak CidB V875L
+        # DUB-domain substitution lowers catalytic efficiency ~2.4-fold and
+        # weakens CI ~2.6-fold without ablating the toxin or its antitoxin's
+        # rescue function.  Each functional toxin locus gets an independent
+        # per-birth draw; the strain-level toxin_enzymatic_activity trait
+        # remains a separate background multiplier.  Unlike a truncation /
+        # catalytic-null (toxin_state="degraded"), hypomorph activity can be
+        # partly compensated by more tandem copies or higher density.
+        functional = [m for m in clone.modules if m.toxin_state == "functional"]
+        for module in functional:
+            if _rand() < hypomorph_rate:
+                module.activity = _clamp(
+                    module.activity * HYPOMORPH_ACTIVITY_FACTOR,
+                    0.0,
+                    1.0,
+                )
+                events.append("hypomorph")
+
+    @staticmethod
+    def _pick_module(modules: list[CifModule]) -> CifModule:
+        return (
+            modules[int(_rand() * len(modules))]
+            if len(modules) > 1
+            else modules[0]
+        )
+
+    def _apply_repertoire_changes(
+        self,
+        clone: "Wolbachia",
+        antitoxin_loss_rate: float,
+        recombination_rate: float,
+        duplication_rate: float,
+        deletion_rate: float,
+        excision_rate: float,
+        experiment: "Experiment | None",
+        events: list[str],
+    ) -> None:
+        """Conditional loss, recombination, copy-number changes and excision."""
         # Repertoire rearrangements ("Intra-lineage microevolution", 2024;
         # "Nanopore sequencing ... multicopy gene family", 2023).
         cid_modules = [m for m in clone.modules if m.family != "cin"]
 
-        def pick(modules: list[CifModule]) -> CifModule:
-            return modules[int(_rand() * len(modules))] if len(modules) > 1 else modules[0]
-
-        # Conditional antitoxin loss (2024 Discussion): never leaves an
-        # active toxin without any rescue in the repertoire.
+        # Conditional antitoxin loss (Martinez et al. 2020: cifB loses
+        # function first, then cifA; 2024 Discussion): never leaves an
+        # active toxin without any rescue in the repertoire.  If the toxin is
+        # still functional, this loss is a cifA-first event.
         if antitoxin_loss_rate > 0.0 and _rand() < antitoxin_loss_rate:
-            candidates = [m for m in clone.modules if clone.antitoxin_loss_allowed(m)]
+            candidates = [
+                m for m in clone.modules if clone.antitoxin_loss_allowed(m)
+            ]
             if candidates:
-                pick(candidates).antitoxin_state = "degraded"
+                chosen = self._pick_module(candidates)
+                if experiment is not None and chosen.toxin_state == "functional":
+                    experiment.cif_loss_order["cifA_first"] += 1
+                chosen.antitoxin_state = "degraded"
                 events.append("antitoxin_loss")
 
         # Recombination between homologous variants: a crossover in either
@@ -2040,33 +2335,40 @@ class Wolbachia:
         # drive rapid CI evolution; chimeric Cif proteins also bind their
         # parental cognates only partially ("Crystal Structures of Wolbachia
         # CidA and CidB ...", 2022), which the bit-fraction compatibility
-        # score represents.
+        # score represents.  Martinez et al. (2020) showed recombination is
+        # restricted to closely related homologs (82/83 events within a Type,
+        # none between Types), so a partner with a different cif_type is not
+        # eligible (the same-Type cid case keeps the previous RNG sequence).
         if recombination_rate > 0.0 and len(cid_modules) >= 2:
             if _rand() < recombination_rate:
                 first = int(_rand() * len(cid_modules))
-                second = int(_rand() * (len(cid_modules) - 1))
-                if second >= first:
-                    second += 1
-                recipient, donor = cid_modules[first], cid_modules[second]
-                use_toxin = _rand() < 0.5
-                target = recipient.toxin if use_toxin else recipient.antitoxin
-                source = donor.toxin if use_toxin else donor.antitoxin
-                if len(target) >= 2:
-                    cut = 1 + int(_rand() * (len(target) - 1))
-                    chimera = target[:cut] + source[cut:]
-                    if chimera != target:
-                        target[:] = chimera
-                        events.append("recombination")
+                recipient = cid_modules[first]
+                partners = [
+                    m
+                    for m in cid_modules
+                    if m is not recipient and m.cif_type == recipient.cif_type
+                ]
+                if partners:
+                    donor = partners[int(_rand() * len(partners))]
+                    use_toxin = _rand() < 0.5
+                    target = recipient.toxin if use_toxin else recipient.antitoxin
+                    source = donor.toxin if use_toxin else donor.antitoxin
+                    if len(target) >= 2:
+                        cut = 1 + int(_rand() * (len(target) - 1))
+                        chimera = target[:cut] + source[cut:]
+                        if chimera != target:
+                            target[:] = chimera
+                            events.append("recombination")
 
         # Amplification (extra tandem copy, raising toxin dosage) and loss of
         # a copy or of a whole tandem; at least one module always remains.
         if duplication_rate > 0.0 and cid_modules and _rand() < duplication_rate:
-            module = pick(cid_modules)
+            module = self._pick_module(cid_modules)
             if module.copies < MAX_MODULE_COPIES:
                 module.copies += 1
                 events.append("duplication")
         if deletion_rate > 0.0 and cid_modules and _rand() < deletion_rate:
-            module = pick(cid_modules)
+            module = self._pick_module(cid_modules)
             if module.copies > 1:
                 module.copies -= 1
                 events.append("deletion")
@@ -2074,6 +2376,28 @@ class Wolbachia:
                 clone.modules.remove(module)
                 events.append("deletion")
 
+        # Pseudogene excision: Martinez et al. (2020) found loss-of-function
+        # mutations sit on terminal branches and pseudogenes rarely persist,
+        # consistent with elimination by prophage excision or loss of the
+        # infection.  Excise one degraded module while at least one module
+        # remains, matching the never-last-module rule of deletion.
+        if excision_rate > 0.0 and len(clone.modules) > 1:
+            degraded = [
+                m
+                for m in clone.modules
+                if m.toxin_state != "functional"
+                or m.antitoxin_state != "functional"
+            ]
+            if degraded and _rand() < excision_rate:
+                module = self._pick_module(degraded)
+                clone.modules.remove(module)
+                events.append("excision")
+
+    @staticmethod
+    def _apply_recruitment(
+        clone: "Wolbachia", recruit_rate: float, events: list[str]
+    ) -> str | None:
+        """Complete a solo-origin lineage with its missing cognate partner."""
         # Rankin et al. (2012) "chicken-and-egg" completion: once a solo gene
         # has survived and spread, a rare birth recruits its missing cognate
         # partner.  Both origins use the same rate and create a new lineage
@@ -2105,7 +2429,17 @@ class Wolbachia:
             if recruited_event is not None:
                 clone.ta_phase = "complex"
                 events.append(recruited_event)
+        return recruited_event
 
+    def _record_fission_lineage(
+        self,
+        clone: "Wolbachia",
+        events: list[str],
+        recruited_event: str | None,
+        experiment: "Experiment | None",
+        day: int | None,
+    ) -> None:
+        """Assign a new strain id for changed lineages and record diagnostics."""
         if events and clone.strain_id == getattr(self, "strain_id", 0):
             _note_strain_id(getattr(self, "strain_id", 0))
             clone.strain_id = _next_strain_id()
@@ -2128,8 +2462,6 @@ class Wolbachia:
                 experiment.recruitment_events += 1
                 if experiment.recruitment_day is None and day is not None:
                     experiment.recruitment_day = day
-
-        return clone
 
 
 # ---------------------------------------------------------------------------
@@ -2200,7 +2532,7 @@ class Insect:
                 dad.baseline_fecundity + mom.baseline_fecundity
             ) / 2.0
             inheritance_noise = (
-                getattr(params, "host_inheritance_noise", 0.0)
+                params.host_inheritance_noise
                 if params is not None
                 else 0.0
             )
@@ -2225,7 +2557,7 @@ class Insect:
                 self._antidotes = [list(allele) for allele in alleles]
                 if (
                     params is not None
-                    and getattr(params, "mutation_rate", 0.0) > 0.0
+                    and params.mutation_rate > 0.0
                     and _rand() < params.mutation_rate
                 ):
                     if len(self._antidotes) > 1:
@@ -2354,8 +2686,8 @@ class Insect:
         """Move/feed/seek water for one day.
 
         ``migration_rate`` is the probability an insect performs its normal
-        daily movement pass; the default 1.0 reproduces the original model
-        and leaves RNG consumption unchanged.  Lower values model spatially
+        daily movement pass; the default 1.0 leaves RNG consumption unchanged.
+        Lower values model spatially
         structured or low-dispersal populations (Rankin et al. 2012;
         Turelli et al. 2022).
         """
@@ -2474,8 +2806,7 @@ class Insect:
 
         Fine (1978) defines ``beta`` as the relative survival of infected
         versus uninfected individuals.  Both classes therefore experience the
-        same baseline mortality here (the original model accidentally made
-        uninfected insects immortal when no infection was present).
+        same baseline mortality here.
 
         The baseline daily mortality probabilities after maturation are 0.25
         for males and 0.025 for females.  For an infected strain with
@@ -2511,7 +2842,7 @@ class Insect:
 
         mortality = baseline_mortality
         coupling = (
-            getattr(params, "host_survival_coupling", 0.0)
+            params.host_survival_coupling
             if params is not None
             else 0.0
         )
@@ -2546,7 +2877,7 @@ class Insect:
                 insects.pop(idx)
                 break
         # Record migration pattern compactly as (initial x, initial y,
-        # final x, final y); serialized to the original JSON shape on output.
+        # final x, final y); serialized to JSON on output.
         patterns = experiment.migration_patterns
         patterns.append(self.initial_x)
         patterns.append(self.initial_y)
@@ -2606,11 +2937,11 @@ class Insect:
         # (default 3) caps reproduction per female; a value <= 0 disables the
         # cap.  --cooldown-jitter optionally adds noise to the 4-day
         # refractory period without changing RNG use at the default 0.
-        max_clutches = int(getattr(params, "max_clutches", DEFAULT_MAX_CLUTCHES))
+        max_clutches = int(params.max_clutches)
         if max_clutches > 0 and self.clutches >= max_clutches:
             return
         cooldown = 4
-        jitter = int(getattr(params, "cooldown_jitter", DEFAULT_COOLDOWN_JITTER))
+        jitter = int(params.cooldown_jitter)
         if jitter > 0:
             cooldown = max(1, cooldown + int((2.0 * _rand() - 1.0) * jitter))
         self.breeding_cooldown = cooldown
@@ -2621,143 +2952,19 @@ class Insect:
         dad_strains = list(dad._infections)
         cell = world.map[self.y][self.x]
         fitness_factor = (
-            getattr(experiment, "current_fitness_factor", 1.0)
+            experiment.current_fitness_factor
             if experiment is not None
             else 1.0
         )
 
-        # --- 1. Potential brood size and condition-dependent F -----------
-        eggs = max(round(100.0 * mom.baseline_fecundity), 0)
-        if mom_strains:
-            fecundity_multiplier = 1.0
-            for strain in mom_strains:
-                fecundity_multiplier *= strain.effective_relative_fecundity(
-                    cell, params, fitness_factor
-                )
-            eggs = max(round(eggs * fecundity_multiplier), 0)
-        # Each carried host antidote costs fecundity (Rankin et al. 2012).
-        if mom._antidotes:
-            cost = _clamp(getattr(params, "host_antidote_cost", 0.0), 0.0, 1.0)
-            eggs = max(round(eggs * (1.0 - cost) ** len(mom._antidotes)), 0)
-
+        eggs = self._brood_egg_count(
+            mom_strains, mom, cell, params, fitness_factor
+        )
         category = ("I" if mom_strains else "U") + (
             "I" if dad_strains else "U"
         )
+        group_counts = self._transmission_groups(mom_strains, eggs, params)
 
-        # --- 2. Maternal transmission: per-strain independent draws ------
-        # Group eggs by the exact subset of strains they inherit.  For a
-        # single strain this reduces to the original infected/uninfected split
-        # and preserves its RNG consumption; for co-infections each strain is
-        # sampled independently so co-transmission probability is d_1 * d_2.
-        group_counts: dict[tuple[int, ...], int] = {}
-        if eggs > 0:
-            if len(mom_strains) == 1:
-                count = _binomial(
-                    eggs, mom_strains[0].effective_transmission(params)
-                )
-                if count > 0:
-                    group_counts[(0,)] = count
-                if eggs - count > 0:
-                    group_counts[()] = eggs - count
-            elif not mom_strains:
-                group_counts[()] = eggs
-            else:
-                egg_sets: list[set[int]] = []
-                for strain in mom_strains:
-                    count = _binomial(eggs, strain.effective_transmission(params))
-                    if count <= 0:
-                        indices: set[int] = set()
-                    elif count >= eggs:
-                        indices = set(range(eggs))
-                    else:
-                        indices = set(random.sample(range(eggs), count))
-                    egg_sets.append(indices)
-                for egg_index in range(eggs):
-                    key = tuple(
-                        strain_index
-                        for strain_index, indices in enumerate(egg_sets)
-                        if egg_index in indices
-                    )
-                    group_counts[key] = group_counts.get(key, 0) + 1
-
-        def hatch_probability(egg_strains: list[Wolbachia]) -> float:
-            """Hatch probability for an egg carrying ``egg_strains``."""
-            if not dad_strains:
-                return 1.0
-            hatch = 1.0
-            host_antidotes = mom._antidotes
-            for father_strain in dad_strains:
-                # Strain-level kill includes somatic tropism, male-age decay,
-                # temperature (Turelli et al. 2022), intracellular density
-                # (Turelli 1994) and toxin localisation/enzymatic efficiency
-                # (Beckmann et al. 2023); defaults equal Turelli's constant s_h.
-                kill = father_strain.effective_ci_kill_rate(
-                    dad, day, cell, params
-                )
-                if kill <= 0.0:
-                    continue
-                # Each toxin-antitoxin tandem is an independent specificity
-                # lock (background/notes/2026_01_20.md; Beckmann et al. 2023;
-                # "Intra-lineage microevolution ...", 2024 repertoires).
-                for module in father_strain.modules:
-                    if module.toxin_state != "functional":
-                        continue
-                    # 2x1 model: sterility needs both cifA and cifB in the
-                    # male, so a tandem without a working antitoxin is inert
-                    # (Beckmann et al. 2023; "Molecular models of CI ...", 2022).
-                    if (
-                        params.ci_model == "2x1"
-                        and module.antitoxin_state != "functional"
-                    ):
-                        continue
-                    # Extra tandem copies raise toxin dosage with saturating
-                    # returns (cidB copy-number variation, 2024).
-                    module_kill = 1.0 - (1.0 - kill) ** module.copies
-                    # An egg rescues the module if any host antidote (Driscoll
-                    # et al. 2020) or any carried strain antitoxin matches,
-                    # weighted by that strain's rescue rate and binding
-                    # affinity (background/notes/2024-08-08.md).  A broader
-                    # antitoxin repertoire rescues more toxins ("a greater
-                    # diversity in the cidA repertoire enables the rescue of a
-                    # wider range of toxins", 2024).
-                    rescue = 0.0
-                    for host_antidote in host_antidotes:
-                        rescue = max(
-                            rescue, _host_antidote_match(host_antidote, module.toxin)
-                        )
-                    for egg_strain in egg_strains:
-                        binding = _clamp(
-                            getattr(
-                                egg_strain,
-                                "binding_affinity",
-                                DEFAULT_BINDING_AFFINITY,
-                            ),
-                            0.0,
-                            MAX_BINDING_AFFINITY,
-                        )
-                        for egg_module in egg_strain.modules:
-                            if egg_module.antitoxin_state != "functional":
-                                continue
-                            compatibility = _bit_match_fraction(
-                                module.toxin, egg_module.antitoxin
-                            )
-                            if compatibility > 0.0:
-                                strain_rescue = _clamp(
-                                    getattr(egg_strain, "ci_rescue_rate", 0.0)
-                                    * binding
-                                    * compatibility,
-                                    0.0,
-                                    1.0,
-                                )
-                                rescue = max(rescue, strain_rescue)
-                    hatch *= _clamp(1.0 - module_kill * (1.0 - rescue), 0.0, 1.0)
-            return _clamp(hatch, 0.0, 1.0)
-
-        # --- 3. Hatch each egg group and create surviving offspring -------
-        # Draw all group survival counts first (infected groups are inserted
-        # before uninfected ones), then create children.  This preserves the
-        # original single-strain RNG order exactly while generalizing to
-        # arbitrary co-infection subsets.
         cell_insects = cell.insects
         curing_rate = params.developmental_curing_rate
         paternal_rate = params.paternal_transmission_rate
@@ -2767,67 +2974,41 @@ class Insect:
             if count <= 0:
                 continue
             egg_strains = [mom_strains[index] for index in key]
-            hatch = hatch_probability(egg_strains)
+            hatch = self._hatch_probability(
+                dad_strains,
+                egg_strains,
+                mom._antidotes,
+                dad,
+                day,
+                cell,
+                params,
+            )
             surviving = _binomial(count, hatch)
             surviving_total += surviving
             surviving_groups.append((egg_strains, surviving))
-
             if experiment is not None:
-                mom_label = (
-                    "+".join(str(getattr(s, "strain_id", 0)) for s in mom_strains)
-                    or "U"
+                self._record_strain_pair_stats(
+                    experiment,
+                    mom_strains,
+                    dad_strains,
+                    len(mom._antidotes),
+                    count,
+                    surviving,
                 )
-                dad_label = (
-                    "+".join(str(getattr(s, "strain_id", 0)) for s in dad_strains)
-                    or "U"
-                )
-                antidote_label = f"A{len(mom._antidotes)}"
-                pair_key = f"{mom_label}x{dad_label}|{antidote_label}"
-                pair_stats = experiment.strain_pair_stats.get(pair_key)
-                if pair_stats is None:
-                    pair_stats = [0.0, 0.0]
-                    experiment.strain_pair_stats[pair_key] = pair_stats
-                pair_stats[0] += count
-                pair_stats[1] += surviving
 
         for egg_strains, surviving in surviving_groups:
             for _ in range(surviving):
-                child = Insect(dad, mom, params)
-                for source_strain in egg_strains:
-                    # Developmental curing: some infected larvae lose their
-                    # infection during development, one explanation for
-                    # uninfected individuals in mostly infected populations
-                    # (Turelli 1994, citing Turelli et al. 1992).
-                    if curing_rate > 0.0 and _rand() < curing_rate:
-                        continue
-                    child_strain = source_strain.binary_fission(
-                        getattr(params, "mutation_rate", 0.0),
-                        ci_loss_rate=getattr(params, "ci_loss_rate", 0.0),
-                        experiment=experiment,
-                        params=params,
-                        day=day,
-                    )
-                    child._infections.append(child_strain)
-                    if experiment is not None:
-                        experiment.register_strain(child_strain)
-                # Laboratory-only paternal transmission; absent in nature
-                # (Turelli 1994 notes it happens in the lab but not in the
-                # field), so the default is 0.
-                if paternal_rate > 0.0:
-                    for father_strain in dad_strains:
-                        if (
-                            not child.has_strain(father_strain.strain_id)
-                            and _rand() < paternal_rate
-                        ):
-                            paternal_strain = father_strain.binary_fission(0.0)
-                            child._infections.append(paternal_strain)
-                            if experiment is not None:
-                                experiment.register_strain(paternal_strain)
-                cell_insects.append(child)
-                child.x = self.x
-                child.y = self.y
-                child.initial_x = self.x
-                child.initial_y = self.y
+                self._create_offspring(
+                    cell_insects,
+                    dad,
+                    dad_strains,
+                    egg_strains,
+                    params,
+                    experiment,
+                    day,
+                    curing_rate,
+                    paternal_rate,
+                )
 
         # --- 4. Record cross-type diagnostics -----------------------------
         # Kept per brood (not per egg group) so the original UU/UI/IU/II
@@ -2839,6 +3020,232 @@ class Insect:
 
         self.breeding_successes = float(surviving_total)
         mate.breeding_successes = float(surviving_total)
+
+    @staticmethod
+    def _brood_egg_count(
+        mom_strains: list[Wolbachia],
+        mom: "Insect",
+        cell: "MapCell",
+        params: "ExperimentParams",
+        fitness_factor: float,
+    ) -> int:
+        """Potential brood size after condition-dependent F and antidote cost."""
+        eggs = max(round(100.0 * mom.baseline_fecundity), 0)
+        if mom_strains:
+            fecundity_multiplier = 1.0
+            for strain in mom_strains:
+                fecundity_multiplier *= strain.effective_relative_fecundity(
+                    cell, params, fitness_factor
+                )
+            eggs = max(round(eggs * fecundity_multiplier), 0)
+        # Each carried host antidote costs fecundity (Rankin et al. 2012).
+        if mom._antidotes:
+            cost = _clamp(params.host_antidote_cost, 0.0, 1.0)
+            eggs = max(round(eggs * (1.0 - cost) ** len(mom._antidotes)), 0)
+        return eggs
+
+    @staticmethod
+    def _transmission_groups(
+        mom_strains: list[Wolbachia], eggs: int, params: "ExperimentParams"
+    ) -> dict[tuple[int, ...], int]:
+        """Group eggs by the exact subset of maternal strains they inherit."""
+        group_counts: dict[tuple[int, ...], int] = {}
+        if eggs <= 0:
+            return group_counts
+        if len(mom_strains) == 1:
+            count = _binomial(
+                eggs, mom_strains[0].effective_transmission(params)
+            )
+            if count > 0:
+                group_counts[(0,)] = count
+            if eggs - count > 0:
+                group_counts[()] = eggs - count
+        elif not mom_strains:
+            group_counts[()] = eggs
+        else:
+            egg_sets: list[set[int]] = []
+            for strain in mom_strains:
+                count = _binomial(eggs, strain.effective_transmission(params))
+                if count <= 0:
+                    indices: set[int] = set()
+                elif count >= eggs:
+                    indices = set(range(eggs))
+                else:
+                    indices = set(random.sample(range(eggs), count))
+                egg_sets.append(indices)
+            for egg_index in range(eggs):
+                key = tuple(
+                    strain_index
+                    for strain_index, indices in enumerate(egg_sets)
+                    if egg_index in indices
+                )
+                group_counts[key] = group_counts.get(key, 0) + 1
+        return group_counts
+
+    @staticmethod
+    def _hatch_probability(
+        dad_strains: list[Wolbachia],
+        egg_strains: list[Wolbachia],
+        host_antidotes: list[list[int]],
+        dad: "Insect",
+        day: int,
+        cell: "MapCell",
+        params: "ExperimentParams",
+    ) -> float:
+        """Hatch probability for an egg carrying ``egg_strains``."""
+        if not dad_strains:
+            return 1.0
+        hatch = 1.0
+        for father_strain in dad_strains:
+            # Strain-level kill includes somatic tropism, male-age decay,
+            # temperature (Turelli et al. 2022), intracellular density
+            # (Turelli 1994), toxin localisation and strain-level enzymatic
+            # efficiency (Beckmann et al. 2021, 2023); defaults equal
+            # Turelli's constant s_h.
+            kill = father_strain.effective_ci_kill_rate(dad, day, cell, params)
+            if kill <= 0.0:
+                continue
+            # Each toxin-antitoxin tandem is an independent specificity lock
+            # (background/notes/2026_01_20.md; Beckmann et al. 2023;
+            # "Intra-lineage microevolution ...", 2024 repertoires).
+            for module in father_strain.modules:
+                if module.toxin_state != "functional":
+                    continue
+                # 2x1 model: sterility needs both cifA and cifB in the male,
+                # so a tandem without a working antitoxin is inert (Beckmann
+                # et al. 2023; "Molecular models of CI ...", 2022).
+                if (
+                    params.ci_model == "2x1"
+                    and module.antitoxin_state != "functional"
+                ):
+                    continue
+                # Per-module catalytic activity captures single-mutation
+                # hypomorphs (Beckmann et al. 2021, PNAS 118:e2113271118:
+                # CidB V875L reduces DUB efficiency ~2.4-fold and CI strength
+                # ~2.6-fold).  Extra tandem copies then raise toxin dosage
+                # with saturating returns, so higher copy number or density
+                # can partly compensate a hypomorph while a degradation/
+                # truncation (toxin_state != "functional") cannot be rescued.
+                effective_kill = _clamp(
+                    kill * _clamp(module.activity, 0.0, 1.0), 0.0, 1.0
+                )
+                if effective_kill <= 0.0:
+                    continue
+                module_kill = 1.0 - (1.0 - effective_kill) ** module.copies
+                # An egg rescues the module if any host antidote (Driscoll
+                # et al. 2020) or any carried strain antitoxin matches,
+                # weighted by that strain's rescue rate and binding affinity
+                # (background/notes/2024-08-08.md).  A broader antitoxin
+                # repertoire rescues more toxins ("a greater diversity in the
+                # cidA repertoire enables the rescue of a wider range of
+                # toxins", 2024).
+                rescue = 0.0
+                for host_antidote in host_antidotes:
+                    rescue = max(
+                        rescue, _host_antidote_match(host_antidote, module.toxin)
+                    )
+                for egg_strain in egg_strains:
+                    binding = _clamp(
+                        getattr(
+                            egg_strain,
+                            "binding_affinity",
+                            DEFAULT_BINDING_AFFINITY,
+                        ),
+                        0.0,
+                        MAX_BINDING_AFFINITY,
+                    )
+                    for egg_module in egg_strain.modules:
+                        if egg_module.antitoxin_state != "functional":
+                            continue
+                        compatibility = _bit_match_fraction(
+                            module.toxin, egg_module.antitoxin
+                        )
+                        if compatibility > 0.0:
+                            strain_rescue = _clamp(
+                                getattr(egg_strain, "ci_rescue_rate", 0.0)
+                                * binding
+                                * compatibility,
+                                0.0,
+                                1.0,
+                            )
+                            rescue = max(rescue, strain_rescue)
+                hatch *= _clamp(1.0 - module_kill * (1.0 - rescue), 0.0, 1.0)
+        return _clamp(hatch, 0.0, 1.0)
+
+    @staticmethod
+    def _record_strain_pair_stats(
+        experiment: "Experiment",
+        mom_strains: list[Wolbachia],
+        dad_strains: list[Wolbachia],
+        antidote_count: int,
+        count: int,
+        surviving: int,
+    ) -> None:
+        """Accumulate per strain-pair/host-antidote hatch diagnostics."""
+        mom_label = (
+            "+".join(str(getattr(s, "strain_id", 0)) for s in mom_strains)
+            or "U"
+        )
+        dad_label = (
+            "+".join(str(getattr(s, "strain_id", 0)) for s in dad_strains)
+            or "U"
+        )
+        pair_key = f"{mom_label}x{dad_label}|A{antidote_count}"
+        pair_stats = experiment.strain_pair_stats.get(pair_key)
+        if pair_stats is None:
+            pair_stats = [0.0, 0.0]
+            experiment.strain_pair_stats[pair_key] = pair_stats
+        pair_stats[0] += count
+        pair_stats[1] += surviving
+
+    def _create_offspring(
+        self,
+        cell_insects: list["Insect"],
+        dad: "Insect",
+        dad_strains: list[Wolbachia],
+        egg_strains: list[Wolbachia],
+        params: "ExperimentParams",
+        experiment: "Experiment | None",
+        day: int,
+        curing_rate: float,
+        paternal_rate: float,
+    ) -> None:
+        """Create one surviving offspring inheriting strains with mutation."""
+        child = Insect(dad, self, params)
+        for source_strain in egg_strains:
+            # Developmental curing: some infected larvae lose their infection
+            # during development, one explanation for uninfected individuals
+            # in mostly infected populations (Turelli 1994, citing Turelli et
+            # al. 1992).
+            if curing_rate > 0.0 and _rand() < curing_rate:
+                continue
+            child_strain = source_strain.binary_fission(
+                params.mutation_rate,
+                ci_loss_rate=params.ci_loss_rate,
+                experiment=experiment,
+                params=params,
+                day=day,
+            )
+            child._infections.append(child_strain)
+            if experiment is not None:
+                experiment.register_strain(child_strain)
+        # Laboratory-only paternal transmission; absent in nature (Turelli
+        # 1994 notes it happens in the lab but not in the field), default 0.
+        if paternal_rate > 0.0:
+            for father_strain in dad_strains:
+                if (
+                    not child.has_strain(father_strain.strain_id)
+                    and _rand() < paternal_rate
+                ):
+                    paternal_strain = father_strain.binary_fission(0.0)
+                    child._infections.append(paternal_strain)
+                    if experiment is not None:
+                        experiment.register_strain(paternal_strain)
+        cell_insects.append(child)
+        child.x = self.x
+        child.y = self.y
+        child.initial_x = self.x
+        child.initial_y = self.y
 
 
 # ---------------------------------------------------------------------------
@@ -2860,9 +3267,8 @@ class MapCell:
         self.x = 0
         self.y = 0
         self.terrain_type = "grass"
-        # Resource fields introduced by the web model; now used by
-        # condition-dependent biotin provisioning and thermal microclimate.
-        # The unused legacy ``gravity`` field from the JS port was removed.
+        # Resource fields used by condition-dependent biotin provisioning
+        # and thermal microclimate.
         self.nitrogen_in_environment = _rand()
         self.amino_acids_to_analogues_ratio = _rand()
         self.insects: list[Insect] = []
@@ -2987,7 +3393,7 @@ class World:
 
 
 # ---------------------------------------------------------------------------
-# Terrain generation (matches the canvas initialisation in world/index.html)
+# Terrain generation
 # ---------------------------------------------------------------------------
 
 
@@ -3013,7 +3419,7 @@ def _paint_line(
 
 
 def generate_terrain(width: int = 36, height: int = 36) -> list[list[str]]:
-    """Generate a random terrain map like the web map editor does on load."""
+    """Generate a random terrain map using the default terrain rules."""
     pixels = [["grass" for _ in range(width)] for _ in range(height)]
     for y in range(height):
         for x in range(width):
@@ -3051,7 +3457,7 @@ def load_terrain(path: str, width: int, height: int) -> list[list[str]]:
     ):
         raise ValueError(
             f"Terrain file must be a {height}x{width} JSON matrix "
-            "(same shape as the browser's worldPixels)."
+            "with one terrain entry per cell."
         )
     terrain: list[list[str]] = []
     for row in data:
@@ -3091,6 +3497,8 @@ class ExperimentParams:
         # background/notes/2024-08-08.md; Beckmann et al. 2023)
         "lock_key_bits",
         "toxin_pairs",
+        "module_types",
+        "module_activities",
         "binding_affinity",
         # Life-history refinements (background/notes/2026_03_31.md)
         "max_clutches",
@@ -3148,6 +3556,8 @@ class ExperimentParams:
         mutation_rate: float = 0.0,
         lock_key_bits: int = DEFAULT_LOCK_KEY_BITS,
         toxin_pairs: int = DEFAULT_TOXIN_PAIRS,
+        module_types: tuple[str, ...] | list[str] | str = (),
+        module_activities: tuple[float, ...] | list[float] | str = (),
         binding_affinity: float = DEFAULT_BINDING_AFFINITY,
         max_clutches: int = DEFAULT_MAX_CLUTCHES,
         cooldown_jitter: int = DEFAULT_COOLDOWN_JITTER,
@@ -3192,6 +3602,8 @@ class ExperimentParams:
         self.mutation_rate = mutation_rate
         self.lock_key_bits = lock_key_bits
         self.toxin_pairs = toxin_pairs
+        self.module_types = _parse_cif_type_list(module_types)
+        self.module_activities = _parse_module_activities(module_activities)
         self.binding_affinity = binding_affinity
         self.max_clutches = max_clutches
         self.cooldown_jitter = cooldown_jitter
@@ -3239,8 +3651,8 @@ class ExperimentParams:
 class Experiment:
     """Recorded parameter set, time series and diagnostics for one run.
 
-    The JSON fields retain the browser-compatible core (``infectionRatio``,
-    ``migrationPatterns``, etc.) and add the variables needed to compare a
+    The JSON fields include the core series (``infectionRatio``,
+    ``migrationPatterns``, etc.) and the variables needed to compare a
     run with Fine (1978) and Turelli (1994):
 
     * sex-specific prevalence series;
@@ -3274,6 +3686,7 @@ class Experiment:
         "average_relative_fecundity_over_time",
         "average_maternal_transmission_over_time",
         "average_ci_kill_rate_over_time",
+        "average_effective_ci_kill_rate_over_time",
         "average_ci_rescue_rate_over_time",
         "average_relative_survival_over_time",
         "strain_metadata",
@@ -3291,6 +3704,7 @@ class Experiment:
         "fixation_reached_day",
         "lineage_events",
         "repertoire_events",
+        "cif_loss_order",
         "repertoire_series",
         "secondary_contact_day",
         "ta_origin_hypothesis",
@@ -3333,7 +3747,7 @@ class Experiment:
         self.predicted_equilibrium: float | None = None
 
         # Time series recorded once per simulated day (before that day's
-        # births/deaths, matching the browser's logging order).
+        # births/deaths).
         self.infection_ratio: list[float] = []
         self.male_infection_ratio: list[float] = []
         self.female_infection_ratio: list[float] = []
@@ -3341,6 +3755,7 @@ class Experiment:
         self.average_relative_fecundity_over_time: list[float] = []
         self.average_maternal_transmission_over_time: list[float] = []
         self.average_ci_kill_rate_over_time: list[float] = []
+        self.average_effective_ci_kill_rate_over_time: list[float] = []
         self.average_ci_rescue_rate_over_time: list[float] = []
         self.average_relative_survival_over_time: list[float] = []
 
@@ -3369,6 +3784,14 @@ class Experiment:
             "duplication": 0,
             "deletion": 0,
             "antitoxin_loss": 0,
+            "excision": 0,
+            "hypomorph": 0,
+        }
+        # Martinez et al. (2020): cifB pseudogenizes before cifA.  Count the
+        # order in which each module first loses a functional locus.
+        self.cif_loss_order: dict[str, int] = {
+            "cifB_first": 0,
+            "cifA_first": 0,
         }
         self.repertoire_series: dict[str, list[float]] = {
             "meanModulesPerStrain": [],
@@ -3376,6 +3799,7 @@ class Experiment:
             "distinctToxinVariants": [],
             "distinctAntitoxinVariants": [],
             "meanDensity": [],
+            "meanToxinActivity": [],
         }
         self.secondary_contact_day: int | None = None
         # Origin-study diagnostics (Rankin et al. 2012).  ``recruitment_day``
@@ -3550,12 +3974,80 @@ class Experiment:
             }
         return result
 
+    def final_ci_functional_frequency(self) -> float:
+        """Fraction of final hosts whose strain still has a functional CI pair.
+
+        Unlike ``completeFinalFrequency`` (which only requires a recruited
+        ``taPhase == "complex"`` lineage), this excludes descendants whose
+        toxin and/or antitoxin has since pseudogenized (Martinez et al. 2020,
+        "Life and Death of Selfish Genes", MBE 38:2-15), so post-fixation
+        cif decay is visible in origin-study output.
+        """
+        total = self.final_population_size
+        if total <= 0:
+            return 0.0
+        functional = 0
+        for strain_id, count in self.final_strain_counts.items():
+            metadata = self.strain_metadata.get(f"strain-{strain_id}")
+            if not metadata or metadata.get("taPhase") != "complex":
+                continue
+            modules = metadata.get("modules", [])
+            has_toxin = any(
+                module.get("toxinState") == "functional" for module in modules
+            )
+            has_antitoxin = any(
+                module.get("antitoxinState") == "functional"
+                for module in modules
+            )
+            if has_toxin and has_antitoxin:
+                functional += count
+        return functional / total
+
+    def cif_repertoire_summary_json(self) -> dict[str, object]:
+        """Repertoire state counts and CI-functional carrier fraction.
+
+        Classifies every recorded lineage's modules as intact, rescue-only
+        (toxin pseudogenized first, Martinez et al. 2020), orphan-toxin or
+        pseudogene, complementing the per-lineage ``modules`` metadata, and
+        adds the final functional-CI carrier frequency.
+        """
+        counts = {
+            "intact": 0,
+            "rescueOnly": 0,
+            "orphanToxin": 0,
+            "pseudogene": 0,
+        }
+        activity_sum = 0.0
+        activity_count = 0
+        for metadata in self.strain_metadata.values():
+            for module in metadata.get("modules", []):
+                activity_sum += float(module.get("activity", 1.0))
+                activity_count += 1
+                toxin = module.get("toxinState") == "functional"
+                antitoxin = module.get("antitoxinState") == "functional"
+                if toxin and antitoxin:
+                    counts["intact"] += 1
+                elif antitoxin:
+                    counts["rescueOnly"] += 1
+                elif toxin:
+                    counts["orphanToxin"] += 1
+                else:
+                    counts["pseudogene"] += 1
+        counts["meanModuleActivity"] = (
+            activity_sum / activity_count if activity_count else 0.0
+        )
+        counts["finalFunctionalCiFrequency"] = (
+            self.final_ci_functional_frequency()
+        )
+        return counts
+
     def trait_summary_json(self) -> dict[str, dict]:
         """Mean/std/min/max/final summary of the average-trait time series."""
         series = {
             "relativeFecundity": self.average_relative_fecundity_over_time,
             "maternalTransmission": self.average_maternal_transmission_over_time,
             "ciKillRate": self.average_ci_kill_rate_over_time,
+            "effectiveCiKillRate": self.average_effective_ci_kill_rate_over_time,
             "ciRescueRate": self.average_ci_rescue_rate_over_time,
             "relativeSurvival": self.average_relative_survival_over_time,
         }
@@ -3570,6 +4062,9 @@ class Experiment:
         """
         prevalence_stats = _series_stats(self.infection_ratio)
         ci_kill_stats = _series_stats(self.average_ci_kill_rate_over_time)
+        effective_ci_stats = _series_stats(
+            self.average_effective_ci_kill_rate_over_time
+        )
         return {
             "daysRecorded": len(self.infection_ratio),
             "prevalenceMean": prevalence_stats["mean"],
@@ -3580,6 +4075,8 @@ class Experiment:
             "ciKillMean": ci_kill_stats["mean"],
             "ciKillStd": ci_kill_stats["std"],
             "ciKillFinal": ci_kill_stats["final"],
+            "effectiveCiKillMean": effective_ci_stats["mean"],
+            "effectiveCiKillFinal": effective_ci_stats["final"],
             "oscillationPeriodEstimate": _estimate_oscillation_period(
                 self.infection_ratio
             ),
@@ -3630,6 +4127,9 @@ class Experiment:
                 self.average_maternal_transmission_over_time
             ),
             "averageCiKillRateOverTime": self.average_ci_kill_rate_over_time,
+            "averageEffectiveCiKillRateOverTime": (
+                self.average_effective_ci_kill_rate_over_time
+            ),
             "averageCiRescueRateOverTime": self.average_ci_rescue_rate_over_time,
             "averageRelativeSurvivalOverTime": (
                 self.average_relative_survival_over_time
@@ -3651,6 +4151,8 @@ class Experiment:
             "finalPopulationSize": self.final_population_size,
             "lineageEvents": self.lineage_events,
             "repertoireEvents": self.repertoire_events,
+            "cifLossOrder": self.cif_loss_order,
+            "cifRepertoireSummary": self.cif_repertoire_summary_json(),
             "repertoireOverTime": self.repertoire_series,
             "secondaryContactDay": self.secondary_contact_day,
             "taOrigin": self.ta_origin_hypothesis,
@@ -3715,6 +4217,10 @@ def write_trend_csv(experiment: Experiment, path: str) -> None:
     series: list[tuple[str, list[float]]] = [
         ("infection_ratio", experiment.infection_ratio),
         ("average_ci_kill_rate", experiment.average_ci_kill_rate_over_time),
+        (
+            "average_effective_ci_kill_rate",
+            experiment.average_effective_ci_kill_rate_over_time,
+        ),
         ("average_ci_rescue_rate", experiment.average_ci_rescue_rate_over_time),
         ("average_relative_fecundity", experiment.average_relative_fecundity_over_time),
         ("average_maternal_transmission", experiment.average_maternal_transmission_over_time),
@@ -3746,6 +4252,11 @@ def write_trend_svg(experiment: Experiment, path: str) -> None:
     series: list[tuple[str, str, list[float]]] = [
         ("infection", "#1f77b4", experiment.infection_ratio),
         ("CI kill", "#d62728", experiment.average_ci_kill_rate_over_time),
+        (
+            "effective CI",
+            "#8c564b",
+            experiment.average_effective_ci_kill_rate_over_time,
+        ),
         ("CI rescue", "#2ca02c", experiment.average_ci_rescue_rate_over_time),
         ("relative F", "#9467bd", experiment.average_relative_fecundity_over_time),
         ("co-infection", "#ff7f0e", experiment.coinfection_frequency_over_time),
@@ -3888,8 +4399,8 @@ def k_tournament_with_replacement(eligible_males: list[Insect], k: int = 3):
 class SimulationEngine:
     """Runs one experiment on a fresh world.
 
-    The daily cycle is the web model's cycle: insects migrate, mature females
-    on water cells mate and lay eggs, insects age/may die, and cells are
+    The daily cycle is: insects migrate, mature females
+    on water cells mate and lay eggs, insects age and may die, and cells are
     trimmed to carrying capacity.  In addition to the Fine (1978) / Turelli
     (1994) single-strain rules, the engine implements the real-world
     extensions from Turelli et al. (2022), Driscoll et al. (2020) and Rankin
@@ -3965,13 +4476,13 @@ class SimulationEngine:
         """
         params = self.params
         factor = 1.0
-        cv = getattr(params, "fitness_cv", 0.0)
+        cv = params.fitness_cv
         if cv > 0.0:
             sigma = math.sqrt(math.log(1.0 + cv * cv))
             factor = math.exp(random.gauss(-0.5 * sigma * sigma, sigma))
-        amplitude = getattr(params, "seasonal_amplitude", 0.0)
+        amplitude = params.seasonal_amplitude
         if amplitude > 0.0:
-            period = max(1.0, getattr(params, "seasonal_period", 365.0))
+            period = max(1.0, params.seasonal_period)
             factor *= max(
                 0.0,
                 1.0 + amplitude * math.sin(2.0 * math.pi * day / period),
@@ -4016,12 +4527,12 @@ class SimulationEngine:
         move via mobile genetic elements; Turelli et al. (2022) note that
         CI-causing loci can convert between CI and non-CI lineages.  Both
         processes are skipped entirely at the default rates of 0, so the
-        Fine/Turelli presets keep their original dynamics.
+        Fine/Turelli presets keep their original dynamics.  The cell loop is
+        kept here so the RNG order of horizontal transfer followed by LGT is
+        identical to the single-pass implementation.
         """
-        params = self.params
-        experiment = self.experiment
-        horizontal_rate = getattr(params, "horizontal_transmission_rate", 0.0)
-        lgt_rate = getattr(params, "lgt_rate", 0.0)
+        horizontal_rate = self.params.horizontal_transmission_rate
+        lgt_rate = self.params.lgt_rate
         if horizontal_rate <= 0.0 and lgt_rate <= 0.0:
             return
 
@@ -4030,112 +4541,129 @@ class SimulationEngine:
                 insects = cell.insects
                 if not insects:
                     continue
-
-                # --- Horizontal transmission from somatic-tropic strains --
                 if horizontal_rate > 0.0:
-                    donors: list[tuple[Wolbachia, float]] = []
-                    for host in insects:
-                        for strain in host._infections:
-                            transfer_rate = horizontal_rate * _clamp(
-                                getattr(strain, "somatic_tropism", 1.0), 0.0, 1.0
-                            )
-                            if transfer_rate > 0.0:
-                                donors.append((strain, transfer_rate))
-                    if donors:
-                        # Dense colonies have more host-to-host contacts.
-                        density = _clamp(
-                            len(insects) / max(1, self.carrying_capacity),
-                            0.0,
-                            1.0,
-                        )
-                        for host in list(insects):
-                            if host._infections:
-                                continue
-                            donor, transfer_rate = donors[
-                                int(_rand() * len(donors))
-                            ]
-                            if _rand() < _clamp(transfer_rate * density, 0.0, 1.0):
-                                clone = donor.binary_fission(0.0)
-                                host._infections.append(clone)
-                                experiment.register_strain(clone)
-                                experiment.horizontal_transfer_events += 1
-
-                # --- LGT between co-infecting strains / host capture ------
+                    self._horizontal_transmission_cell(insects, horizontal_rate)
                 if lgt_rate > 0.0:
-                    for host in insects:
-                        if len(host._infections) < 2:
-                            continue
-                        if _rand() >= lgt_rate:
-                            continue
-                        count = len(host._infections)
-                        donor_index = int(_rand() * count)
-                        other_index = (
-                            donor_index + 1 + int(_rand() * (count - 1))
-                        ) % count
-                        donor = host._infections[donor_index]
-                        recipient = host._infections[other_index]
+                    self._apply_lgt_cell(insects, lgt_rate)
 
-                        # Host chromosomal antidote capture models the C. felis
-                        # CI-like antidote genes in Driscoll et al. (2020) and
-                        # the chromosomal resistance of Rankin et al. (2012);
-                        # repeated captures of distinct toxin variants build a
-                        # host antidote *repertoire* (cat flea: two variants).
-                        donor_module = next(
-                            (m for m in donor.modules if m.toxin_state == "functional"),
-                            None,
-                        )
-                        if donor_module is not None and host.capture_antidote(
-                            donor_module.toxin
-                        ):
-                            experiment.lgt_events += 1
+    def _horizontal_transmission_cell(
+        self, insects: list[Insect], horizontal_rate: float
+    ) -> None:
+        """Move clones of somatic-tropic strains to uninfected co-located hosts."""
+        experiment = self.experiment
+        donors: list[tuple[Wolbachia, float]] = []
+        for host in insects:
+            for strain in host._infections:
+                transfer_rate = horizontal_rate * _clamp(
+                    getattr(strain, "somatic_tropism", 1.0), 0.0, 1.0
+                )
+                if transfer_rate > 0.0:
+                    donors.append((strain, transfer_rate))
+        if not donors:
+            return
+        # Dense colonies have more host-to-host contacts.
+        density = _clamp(
+            len(insects) / max(1, self.carrying_capacity), 0.0, 1.0
+        )
+        for host in list(insects):
+            if host._infections:
+                continue
+            donor, transfer_rate = donors[int(_rand() * len(donors))]
+            if _rand() < _clamp(transfer_rate * density, 0.0, 1.0):
+                clone = donor.binary_fission(0.0)
+                host._infections.append(clone)
+                experiment.register_strain(clone)
+                experiment.horizontal_transfer_events += 1
 
-                        # Transfer a toxin-antitoxin tandem into a daughter of
-                        # the recipient strain, creating a new lineage.  cif
-                        # loci move between Wolbachia on WO prophages, so a
-                        # tandem is acquired as a unit ("Intra-lineage
-                        # microevolution ...", 2024; Driscoll et al. 2020).  A
-                        # degraded-toxin tandem is replaced first (re-acquiring
-                        # CI after loss, Turelli et al. 2022); otherwise the
-                        # repertoire grows, replacing a random tandem only at
-                        # the size cap.
-                        transfer = recipient.binary_fission(0.0)
-                        incoming = (donor_module or donor.modules[0]).copy()
-                        slot = next(
-                            (
-                                i
-                                for i, m in enumerate(transfer.modules)
-                                if m.toxin_state != "functional"
-                            ),
-                            None,
-                        )
-                        if slot is not None:
-                            transfer.modules[slot] = incoming
-                        elif len(transfer.modules) < MAX_MODULES:
-                            transfer.modules.append(incoming)
-                        else:
-                            transfer.modules[int(_rand() * len(transfer.modules))] = incoming
-                        transfer.ci_kill_rate = max(
-                            transfer.ci_kill_rate, getattr(donor, "ci_kill_rate", 0.0)
-                        )
-                        transfer.ci_rescue_rate = max(
-                            transfer.ci_rescue_rate, getattr(donor, "ci_rescue_rate", 0.0)
-                        )
-                        _note_strain_id(getattr(recipient, "strain_id", 0))
-                        _note_strain_id(getattr(donor, "strain_id", 0))
-                        transfer.strain_id = _next_strain_id()
-                        transfer.parent_strain_id = getattr(
-                            recipient, "strain_id", 0
-                        )
-                        host._infections[other_index] = transfer
-                        experiment.register_strain(transfer, origin="lgt")
-                        experiment.lineage_events.append(
-                            {
-                                "parentStrainId": transfer.parent_strain_id,
-                                "childStrainId": transfer.strain_id,
-                                "event": "lgt",
-                            }
-                        )
-                        experiment.lgt_events += 1
+    def _apply_lgt_cell(self, insects: list[Insect], lgt_rate: float) -> None:
+        """Apply lateral transfer and host-antidote capture within one cell."""
+        experiment = self.experiment
+        for host in insects:
+            if len(host._infections) < 2:
+                continue
+            if _rand() >= lgt_rate:
+                continue
+            count = len(host._infections)
+            donor_index = int(_rand() * count)
+            other_index = (
+                donor_index + 1 + int(_rand() * (count - 1))
+            ) % count
+            donor = host._infections[donor_index]
+            recipient = host._infections[other_index]
+
+            # Host chromosomal antidote capture models the C. felis CI-like
+            # antidote genes in Driscoll et al. (2020) and the chromosomal
+            # resistance of Rankin et al. (2012); repeated captures of
+            # distinct toxin variants build a host antidote repertoire.
+            donor_module = next(
+                (m for m in donor.modules if m.toxin_state == "functional"),
+                None,
+            )
+            if donor_module is not None and host.capture_antidote(
+                donor_module.toxin
+            ):
+                experiment.lgt_events += 1
+
+            # Transfer an INTACT toxin-antitoxin tandem into a daughter of
+            # the recipient strain, creating a new lineage.  Martinez et al.
+            # (2020) found cif genes are overwhelmingly present as syntenic
+            # cifA-cifB pairs (115/129 cifA copies), are frequently moved
+            # between Wolbachia by WO prophages, and that pseudogenized copies
+            # are rarely horizontally transmitted.  So only a tandem with
+            # functional toxin and antitoxin is an eligible donor; a
+            # pseudogenized tandem is not used as a fallback.  A degraded-toxin
+            # slot in the recipient is replaced first (re-acquiring CI after
+            # loss, Turelli et al. 2022); otherwise the repertoire grows,
+            # replacing a random tandem only at the size cap.
+            intact_module = next(
+                (
+                    m
+                    for m in donor.modules
+                    if m.toxin_state == "functional"
+                    and m.antitoxin_state == "functional"
+                ),
+                None,
+            )
+            if intact_module is None:
+                continue
+            transfer = recipient.binary_fission(0.0)
+            incoming = intact_module.copy()
+            slot = next(
+                (
+                    i
+                    for i, m in enumerate(transfer.modules)
+                    if m.toxin_state != "functional"
+                ),
+                None,
+            )
+            if slot is not None:
+                transfer.modules[slot] = incoming
+            elif len(transfer.modules) < MAX_MODULES:
+                transfer.modules.append(incoming)
+            else:
+                transfer.modules[
+                    int(_rand() * len(transfer.modules))
+                ] = incoming
+            transfer.ci_kill_rate = max(
+                transfer.ci_kill_rate, getattr(donor, "ci_kill_rate", 0.0)
+            )
+            transfer.ci_rescue_rate = max(
+                transfer.ci_rescue_rate, getattr(donor, "ci_rescue_rate", 0.0)
+            )
+            _note_strain_id(getattr(recipient, "strain_id", 0))
+            _note_strain_id(getattr(donor, "strain_id", 0))
+            transfer.strain_id = _next_strain_id()
+            transfer.parent_strain_id = getattr(recipient, "strain_id", 0)
+            host._infections[other_index] = transfer
+            experiment.register_strain(transfer, origin="lgt")
+            experiment.lineage_events.append(
+                {
+                    "parentStrainId": transfer.parent_strain_id,
+                    "childStrainId": transfer.strain_id,
+                    "event": "lgt",
+                }
+            )
+            experiment.lgt_events += 1
 
     def _apply_bottleneck(self, world: World) -> None:
         """Randomly thin each cell to model colony bottlenecks.
@@ -4145,7 +4673,7 @@ class SimulationEngine:
         strain persist; wild populations are larger and more stable.
         """
         survival = _clamp(
-            getattr(self.params, "bottleneck_survival", 1.0), 0.0, 1.0
+            self.params.bottleneck_survival, 0.0, 1.0
         )
         for row in world.map:
             for cell in row:
@@ -4198,11 +4726,11 @@ class SimulationEngine:
         world_map = world.map
 
         max_clutches = int(
-            getattr(params, "max_clutches", DEFAULT_MAX_CLUTCHES)
+            params.max_clutches
         )
 
         # --- Well-mixed mode: one global mating pool and no dispersal ------
-        if getattr(params, "well_mixed", False):
+        if params.well_mixed:
             random.shuffle(population)
             all_males = [male for male in population if male.sex == 1]
             for insect in population:
@@ -4226,8 +4754,8 @@ class SimulationEngine:
 
         width = self.width
         height = self.height
-        # Index mature males by cell before movement; this mirrors the web
-        # implementation and lets females find local mates efficiently.
+        # Index mature males by cell before movement so females can find
+        # local mates efficiently.
         males: list[list[list[Insect]]] = [
             [[] for _ in range(width)] for _ in range(height)
         ]
@@ -4237,7 +4765,7 @@ class SimulationEngine:
 
         # Randomize processing order so early/late cells do not bias events.
         random.shuffle(population)
-        migration_rate = getattr(params, "migration_rate", 1.0)
+        migration_rate = params.migration_rate
         for insect in population:
             insect.migrate(world, migration_rate)
             if (
@@ -4247,8 +4775,8 @@ class SimulationEngine:
                 and (max_clutches <= 0 or insect.clutches < max_clutches)
                 and world_map[insect.y][insect.x].terrain_type == "water"
             ):
-                # Females reproduce only in water cells (matching the web
-                # model and real culicine mosquito oviposition).
+                # Females reproduce only in water cells, matching real
+                # culicine mosquito oviposition.
                 cell_males = males[insect.y][insect.x]
                 eligible_males = [male for male in cell_males if male.age > 14]
                 mate = self._select_mate(eligible_males)
@@ -4257,16 +4785,11 @@ class SimulationEngine:
             insect.age_up(world, experiment, params)
         self._apply_horizontal_and_lgt(world, day)
 
-    def run(self, world: World, display=None, delay: float = 0.0) -> list[Insect]:
-        """Execute the experiment until fixation, eradication or day limit."""
+    def _found_population(self, world: World) -> tuple[list[Insect], list[Wolbachia]]:
+        """Populate the world and create the clonal founder strain(s)."""
         experiment = self.experiment
         params = self.params
-        carrying_capacity = self.carrying_capacity
-        width = self.width
-        height = self.height
-
-        # --- Found the population and introduce initial infections --------
-        world.populate(carrying_capacity)
+        world.populate(self.carrying_capacity)
         all_insects = world.flatten_insects()
 
         # Reset lineage IDs per experiment so seeded runs are reproducible
@@ -4277,8 +4800,8 @@ class SimulationEngine:
         # traits; additional founders use the preset's secondary configuration
         # (e.g. colinear wCfeT-like mutualist + wCfeJ-like CI strain) or clone
         # the primary traits with a fresh random specificity.
-        founder_count = max(1, int(getattr(params, "founder_strain_count", 1)))
-        secondary_config = getattr(params, "secondary_strain_config", None)
+        founder_count = max(1, int(params.founder_strain_count))
+        secondary_config = params.secondary_strain_config
         founder_strains: list[Wolbachia] = []
         for founder_index in range(founder_count):
             founder = Wolbachia(params)
@@ -4288,49 +4811,60 @@ class SimulationEngine:
                         setattr(founder, attr, value)
             founder_strains.append(founder)
             experiment.register_strain(founder, origin="founder")
+        return all_insects, founder_strains
 
-        def seed_sex(
-            hosts: list[Insect],
-            percent: float,
-            exact_count: int | None,
-        ) -> None:
-            # A host drawn as infected receives every founder strain; for one
-            # founder this is exactly the original infection draw, while for
-            # co-infection presets it seeds true multi-strain infections
-            # (Driscoll et al. 2020).
-            if exact_count is not None:
-                count = min(len(hosts), max(0, int(exact_count)))
-                chosen = random.sample(hosts, count)
-                for host in chosen:
-                    for founder in founder_strains:
-                        host.introduce_infection(
-                            params, founder, allow_additional=True
-                        )
-                return
-            for host in hosts:
-                if _rand() < percent:
-                    for founder in founder_strains:
-                        host.introduce_infection(
-                            params, founder, allow_additional=True
-                        )
+    def _seed_sex(
+        self,
+        hosts: list[Insect],
+        percent: float,
+        exact_count: int | None,
+        founder_strains: list[Wolbachia],
+    ) -> None:
+        """Infect a sex class by fraction or exact count with all founders."""
+        params = self.params
+        # A host drawn as infected receives every founder strain; for one
+        # founder this is exactly the original infection draw, while for
+        # co-infection presets it seeds true multi-strain infections
+        # (Driscoll et al. 2020).
+        if exact_count is not None:
+            count = min(len(hosts), max(0, int(exact_count)))
+            chosen = random.sample(hosts, count)
+            for host in chosen:
+                for founder in founder_strains:
+                    host.introduce_infection(
+                        params, founder, allow_additional=True
+                    )
+            return
+        for host in hosts:
+            if _rand() < percent:
+                for founder in founder_strains:
+                    host.introduce_infection(
+                        params, founder, allow_additional=True
+                    )
 
-        male_percent = experiment.infected_males_at_start
-        female_percent = experiment.infected_females_at_start
-        seed_sex(
+    def _seed_initial_infections(
+        self, all_insects: list[Insect], founder_strains: list[Wolbachia]
+    ) -> None:
+        """Seed male/female infections and optional host antidotes."""
+        experiment = self.experiment
+        params = self.params
+        self._seed_sex(
             [insect for insect in all_insects if insect.sex == 1],
-            male_percent,
-            getattr(params, "infected_male_count", None),
+            experiment.infected_males_at_start,
+            params.infected_male_count,
+            founder_strains,
         )
-        seed_sex(
+        self._seed_sex(
             [insect for insect in all_insects if insect.sex == 0],
-            female_percent,
-            getattr(params, "infected_female_count", None),
+            experiment.infected_females_at_start,
+            params.infected_female_count,
+            founder_strains,
         )
 
         # Seed host chromosomal antidotes (Driscoll et al. 2020; Rankin et
         # al. 2012).  Off by default so legacy presets are unchanged.
         antidote_rate = _clamp(
-            getattr(params, "host_antidote_rate", 0.0), 0.0, 1.0
+            params.host_antidote_rate, 0.0, 1.0
         )
         if antidote_rate > 0.0:
             for host in all_insects:
@@ -4338,263 +4872,258 @@ class SimulationEngine:
                     donor = founder_strains[int(_rand() * len(founder_strains))]
                     host.host_antidote = list(donor.toxin)
 
-        # Two-step emergence of new CI patterns ("Intra-lineage microevolution
-        # ...", 2024): the world is split into west/east halves that cannot
-        # exchange insects until ``--isolation-days`` have passed, so the
-        # repertoires can diverge locally before secondary contact.  A
-        # one-column world cannot be split.
-        isolation_days = int(params.isolation_days)
-        if isolation_days > 0 and width >= 2 and not params.well_mixed:
-            world.barrier_x = width // 2
-            experiment.secondary_contact_day = isolation_days
-
-        current_day = 0
-        days = self.days
-        if display is not None:
-            display.begin_experiment(self.experiment_label)
-            if not display.final_only:
-                display.draw(
-                    world,
-                    current_day,
-                    sum(1 for m in all_insects if m._infections),
-                    len(all_insects),
-                )
-                if delay:
-                    time.sleep(delay)
-
-        stop_reason = ""
-        fixation_streak = 0
-        fixation_reached = False
-        fixation_reached_day: int | None = None
-        post_fixation_days = max(
-            0, int(getattr(params, "post_fixation_days", 0))
-        )
-        post_fixation_remaining = 0
-        bottleneck_period = int(getattr(params, "bottleneck_period", 0))
-
-        while True:
-            experiment.current_fitness_factor = self._fitness_factor(current_day)
-            world.barrier_active = current_day < isolation_days
-
-            # --- Count current infection status by sex --------------------
-            total = len(all_insects)
-            infected_males = 0
-            infected_females = 0
-            males_total = 0
-            females_total = 0
-            infected_insects: list[Insect] = []
-            for insect in all_insects:
-                is_infected = bool(insect._infections)
-                if insect.sex == 1:
-                    males_total += 1
-                    if is_infected:
-                        infected_males += 1
-                else:
-                    females_total += 1
-                    if is_infected:
-                        infected_females += 1
+    @staticmethod
+    def _count_infections(
+        all_insects: list[Insect],
+    ) -> tuple[int, int, int, int, list[Insect]]:
+        """Count infected/total males and females and collect infected hosts."""
+        infected_males = 0
+        infected_females = 0
+        males_total = 0
+        females_total = 0
+        infected_insects: list[Insect] = []
+        for insect in all_insects:
+            is_infected = bool(insect._infections)
+            if insect.sex == 1:
+                males_total += 1
                 if is_infected:
-                    infected_insects.append(insect)
+                    infected_males += 1
+            else:
+                females_total += 1
+                if is_infected:
+                    infected_females += 1
+            if is_infected:
+                infected_insects.append(insect)
+        return (
+            infected_males,
+            infected_females,
+            males_total,
+            females_total,
+            infected_insects,
+        )
 
-            infected_count = infected_males + infected_females
+    def _record_daily_stats(
+        self,
+        world: World,
+        all_insects: list[Insect],
+        infected_insects: list[Insect],
+        total: int,
+        prevalence: float,
+        infected_males: int,
+        infected_females: int,
+        males_total: int,
+        females_total: int,
+    ) -> None:
+        """Append infection, strain, repertoire and trait series for one day."""
+        experiment = self.experiment
+        params = self.params
+        experiment.infection_ratio.append(prevalence)
+        experiment.male_infection_ratio.append(
+            infected_males / males_total if males_total else 0.0
+        )
+        experiment.female_infection_ratio.append(
+            infected_females / females_total if females_total else 0.0
+        )
 
-            # --- Stop conditions ------------------------------------------
-            if total == 0 or infected_count == 0:
-                stop_reason = "eradicated"
-                break
+        reproducing = [m for m in all_insects if m.breeding_successes > 0]
+        if reproducing:
+            average_success = sum(
+                m.breeding_successes for m in reproducing
+            ) / len(reproducing)
+        else:
+            average_success = 0.0
+        experiment.reproductive_success_over_time.append(average_success)
 
-            prevalence = infected_count / total
-
-            if prevalence >= self.fixation_threshold:
-                fixation_streak += 1
-                if (
-                    fixation_streak >= self.fixation_window
-                    and not fixation_reached
-                ):
-                    fixation_reached = True
-                    fixation_reached_day = current_day
-                    stop_reason = (
-                        "fixation" if infected_count == total else "near_fixation"
+        # Per-strain frequencies, co-infection and host antidotes.
+        strain_counts: dict[int, int] = {}
+        representatives: dict[int, Wolbachia] = {}
+        all_strains: list[Wolbachia] = []
+        coinfected_hosts = 0
+        for insect in infected_insects:
+            carried_ids: set[int] = set()
+            for strain in insect._infections:
+                experiment.register_strain(strain)
+                all_strains.append(strain)
+                strain_id = getattr(strain, "strain_id", 0)
+                representatives.setdefault(strain_id, strain)
+                carried_ids.add(strain_id)
+            for strain_id in carried_ids:
+                strain_counts[strain_id] = strain_counts.get(strain_id, 0) + 1
+            if len(carried_ids) >= 2:
+                coinfected_hosts += 1
+        metadata_keys = sorted(experiment.strain_metadata)
+        experiment.strain_frequency_over_time.append(
+            {
+                key: (
+                    strain_counts.get(
+                        experiment.strain_metadata[key]["strainId"], 0
                     )
-                    # background/notes/2024-08-08.md: once fixation is reached
-                    # there is little CI selection left, so CI loci may decay
-                    # or cycle.  --post-fixation-days keeps recording after
-                    # the fixation criterion for that many extra days; 0
-                    # preserves the original immediate stop.
-                    if post_fixation_days <= 0:
-                        break
-                    post_fixation_remaining = post_fixation_days
-            else:
-                fixation_streak = 0
+                    / total
+                    if total
+                    else 0.0
+                )
+                for key in metadata_keys
+            }
+        )
+        experiment.coinfection_frequency_over_time.append(
+            coinfected_hosts / total if total else 0.0
+        )
+        experiment.host_antidote_frequency_over_time.append(
+            sum(1 for m in all_insects if m.host_antidote is not None)
+            / total
+            if total
+            else 0.0
+        )
+        experiment.female_census_over_time.append(females_total)
+        experiment.local_relatedness_over_time.append(
+            self._local_relatedness(world)
+        )
 
-            if current_day >= days:
-                if not fixation_reached:
-                    stop_reason = "day_limit"
-                break
-
-            # --- Record daily population and trait statistics -------------
-            experiment.infection_ratio.append(prevalence)
-            experiment.male_infection_ratio.append(
-                infected_males / males_total if males_total else 0.0
+        # Repertoire statistics: size, amplification and diversity of the
+        # toxin/antitoxin variants circulating in the population (the
+        # observables of the 2024 cid-repertoire study and the 2023 copy-
+        # number reconstruction), plus mean intracellular density and module
+        # activity.  A strain's repertoire only changes when it gets a new
+        # strain_id, so one representative per lineage weighted by its carrier
+        # count is exact and much cheaper than scanning every carrier.
+        series = experiment.repertoire_series
+        carriers = sum(strain_counts.values())
+        if carriers:
+            series["meanModulesPerStrain"].append(
+                sum(
+                    len(representatives[i].modules) * n
+                    for i, n in strain_counts.items()
+                )
+                / carriers
             )
-            experiment.female_infection_ratio.append(
-                infected_females / females_total if females_total else 0.0
+            series["meanCopiesPerStrain"].append(
+                sum(
+                    representatives[i].total_copies() * n
+                    for i, n in strain_counts.items()
+                )
+                / carriers
             )
-
-            reproducing = [m for m in all_insects if m.breeding_successes > 0]
-            if reproducing:
-                average_success = sum(
-                    m.breeding_successes for m in reproducing
-                ) / len(reproducing)
-            else:
-                average_success = 0.0
-            experiment.reproductive_success_over_time.append(average_success)
-
-            # Per-strain frequencies, co-infection and host antidotes.
-            strain_counts: dict[int, int] = {}
-            representatives: dict[int, Wolbachia] = {}
-            coinfected_hosts = 0
-            all_strains: list[Wolbachia] = []
-            for insect in infected_insects:
-                carried_ids: set[int] = set()
-                for strain in insect._infections:
-                    experiment.register_strain(strain)
-                    all_strains.append(strain)
-                    strain_id = getattr(strain, "strain_id", 0)
-                    representatives.setdefault(strain_id, strain)
-                    carried_ids.add(strain_id)
-                for strain_id in carried_ids:
-                    strain_counts[strain_id] = strain_counts.get(strain_id, 0) + 1
-                if len(carried_ids) >= 2:
-                    coinfected_hosts += 1
-            metadata_keys = sorted(experiment.strain_metadata)
-            experiment.strain_frequency_over_time.append(
-                {
-                    key: (
-                        strain_counts.get(
-                            experiment.strain_metadata[key]["strainId"], 0
-                        )
-                        / total
-                        if total
+            series["distinctToxinVariants"].append(
+                len(
+                    {
+                        tuple(m.toxin)
+                        for s in representatives.values()
+                        for m in s.modules
+                    }
+                )
+            )
+            series["distinctAntitoxinVariants"].append(
+                len(
+                    {
+                        tuple(m.antitoxin)
+                        for s in representatives.values()
+                        for m in s.modules
+                    }
+                )
+            )
+            series["meanDensity"].append(
+                sum(
+                    representatives[i].density * n
+                    for i, n in strain_counts.items()
+                )
+                / carriers
+            )
+            series["meanToxinActivity"].append(
+                sum(
+                    (
+                        sum(m.activity for m in representatives[i].modules)
+                        / len(representatives[i].modules)
+                        if representatives[i].modules
                         else 0.0
                     )
-                    for key in metadata_keys
-                }
-            )
-            experiment.coinfection_frequency_over_time.append(
-                coinfected_hosts / total if total else 0.0
-            )
-            experiment.host_antidote_frequency_over_time.append(
-                sum(1 for m in all_insects if m.host_antidote is not None)
-                / total
-                if total
-                else 0.0
-            )
-            experiment.female_census_over_time.append(females_total)
-            experiment.local_relatedness_over_time.append(
-                self._local_relatedness(world)
-            )
-
-            # Repertoire statistics: size, amplification and diversity of the
-            # toxin/antitoxin variants circulating in the population (the
-            # observables of the 2024 cid-repertoire study and the 2023 copy-
-            # number reconstruction), plus mean intracellular density.  A
-            # strain's repertoire only changes when it gets a new strain_id,
-            # so one representative per lineage weighted by its carrier count
-            # is exact and much cheaper than scanning every carrier.
-            series = experiment.repertoire_series
-            carriers = sum(strain_counts.values())
-            if carriers:
-                series["meanModulesPerStrain"].append(
-                    sum(len(representatives[i].modules) * n for i, n in strain_counts.items())
-                    / carriers
+                    * n
+                    for i, n in strain_counts.items()
                 )
-                series["meanCopiesPerStrain"].append(
-                    sum(representatives[i].total_copies() * n for i, n in strain_counts.items())
-                    / carriers
-                )
-                series["distinctToxinVariants"].append(
-                    len({tuple(m.toxin) for s in representatives.values() for m in s.modules})
-                )
-                series["distinctAntitoxinVariants"].append(
-                    len({tuple(m.antitoxin) for s in representatives.values() for m in s.modules})
-                )
-                series["meanDensity"].append(
-                    sum(representatives[i].density * n for i, n in strain_counts.items())
-                    / carriers
-                )
-            else:
-                for values in series.values():
-                    values.append(0.0)
-
-            # Average traits across all carried strains (identical to the
-            # old per-host average when only one strain is present).
-            num_strains = len(all_strains)
-            sum_f = sum_d = sum_kill = sum_rescue = sum_beta = 0.0
-            for strain in all_strains:
-                sum_f += getattr(strain, "relative_fecundity", 1.0)
-                sum_d += getattr(strain, "maternal_transmission_rate", 1.0)
-                sum_kill += getattr(strain, "ci_kill_rate", 0.0)
-                sum_rescue += getattr(strain, "ci_rescue_rate", 0.0)
-                sum_beta += getattr(strain, "relative_survival", 1.0)
-            experiment.average_relative_fecundity_over_time.append(
-                sum_f / num_strains if num_strains else 0.0
+                / carriers
             )
-            experiment.average_maternal_transmission_over_time.append(
-                sum_d / num_strains if num_strains else 0.0
+        else:
+            for values in series.values():
+                values.append(0.0)
+
+        # Average traits across all carried strains (identical to the
+        # old per-host average when only one strain is present).
+        num_strains = len(all_strains)
+        sum_f = sum_d = sum_kill = sum_eff = sum_rescue = sum_beta = 0.0
+        for strain in all_strains:
+            sum_f += getattr(strain, "relative_fecundity", 1.0)
+            sum_d += getattr(strain, "maternal_transmission_rate", 1.0)
+            sum_kill += getattr(strain, "ci_kill_rate", 0.0)
+            sum_eff += strain.intrinsic_ci_strength(params)
+            sum_rescue += getattr(strain, "ci_rescue_rate", 0.0)
+            sum_beta += getattr(strain, "relative_survival", 1.0)
+        experiment.average_relative_fecundity_over_time.append(
+            sum_f / num_strains if num_strains else 0.0
+        )
+        experiment.average_maternal_transmission_over_time.append(
+            sum_d / num_strains if num_strains else 0.0
+        )
+        experiment.average_ci_kill_rate_over_time.append(
+            sum_kill / num_strains if num_strains else 0.0
+        )
+        experiment.average_effective_ci_kill_rate_over_time.append(
+            sum_eff / num_strains if num_strains else 0.0
+        )
+        experiment.average_ci_rescue_rate_over_time.append(
+            sum_rescue / num_strains if num_strains else 0.0
+        )
+        experiment.average_relative_survival_over_time.append(
+            sum_beta / num_strains if num_strains else 0.0
+        )
+
+    def _regulate_population(
+        self, world: World, all_insects: list[Insect]
+    ) -> list[Insect]:
+        """Apply well-mixed global regulation or per-cell carrying capacity."""
+        params = self.params
+        if params.well_mixed:
+            # Gather live insects, trim globally and redistribute for
+            # display/next-day cells.
+            return self._well_mixed_regulate(world, world.flatten_insects())
+        # Apply carrying capacity per cell after births and deaths.
+        population: list[Insect] = []
+        for y in range(self.height):
+            row = world.map[y]
+            for x in range(self.width):
+                cell_insects = row[x].insects
+                self._trim_cell(cell_insects)
+                population.extend(cell_insects)
+        return population
+
+    @staticmethod
+    def _draw_frame(
+        display: "ConsoleDisplay | None",
+        world: World,
+        day: int,
+        all_insects: list[Insect],
+        delay: float,
+    ) -> None:
+        """Draw a live terminal frame when the display is in live mode."""
+        if display is not None and not display.final_only:
+            display.draw(
+                world,
+                day,
+                sum(1 for m in all_insects if m._infections),
+                len(all_insects),
             )
-            experiment.average_ci_kill_rate_over_time.append(
-                sum_kill / num_strains if num_strains else 0.0
-            )
-            experiment.average_ci_rescue_rate_over_time.append(
-                sum_rescue / num_strains if num_strains else 0.0
-            )
-            experiment.average_relative_survival_over_time.append(
-                sum_beta / num_strains if num_strains else 0.0
-            )
+            if delay:
+                time.sleep(delay)
 
-            # --- Advance one day ------------------------------------------
-            self._insect_day(all_insects, world, current_day)
-
-            if (
-                bottleneck_period > 0
-                and (current_day + 1) % bottleneck_period == 0
-            ):
-                self._apply_bottleneck(world)
-
-            if getattr(params, "well_mixed", False):
-                # Gather live insects, trim globally and redistribute for
-                # display/next-day cells.
-                all_insects = self._well_mixed_regulate(
-                    world, world.flatten_insects()
-                )
-            else:
-                # Apply carrying capacity per cell after births and deaths.
-                population: list[Insect] = []
-                for y in range(height):
-                    row = world.map[y]
-                    for x in range(width):
-                        cell_insects = row[x].insects
-                        self._trim_cell(cell_insects)
-                        population.extend(cell_insects)
-                all_insects = population
-            current_day += 1
-
-            if display is not None and not display.final_only:
-                display.draw(
-                    world,
-                    current_day,
-                    sum(1 for m in all_insects if m._infections),
-                    len(all_insects),
-                )
-                if delay:
-                    time.sleep(delay)
-
-            if fixation_reached and post_fixation_remaining > 0:
-                post_fixation_remaining -= 1
-                if post_fixation_remaining <= 0:
-                    break
-
+    def _finalize_experiment(
+        self,
+        world: World,
+        display: "ConsoleDisplay | None",
+        all_insects: list[Insect],
+        stop_reason: str,
+        current_day: int,
+        fixation_reached_day: int | None,
+    ) -> list[Insect]:
+        """Store final counts/stop state and close the display."""
+        experiment = self.experiment
         experiment.fixation_reached_day = fixation_reached_day
         experiment.final_population_size = len(all_insects)
         final_strain_counts: dict[int, int] = {}
@@ -4624,6 +5153,126 @@ class SimulationEngine:
             )
         return all_insects
 
+    def run(self, world: World, display=None, delay: float = 0.0) -> list[Insect]:
+        """Execute the experiment until fixation, eradication or day limit."""
+        experiment = self.experiment
+        params = self.params
+
+        # --- Found the population and introduce initial infections --------
+        all_insects, founder_strains = self._found_population(world)
+        self._seed_initial_infections(all_insects, founder_strains)
+
+        # Two-step emergence of new CI patterns ("Intra-lineage microevolution
+        # ...", 2024): the world is split into west/east halves that cannot
+        # exchange insects until ``--isolation-days`` have passed, so the
+        # repertoires can diverge locally before secondary contact.  A
+        # one-column world cannot be split.
+        isolation_days = int(params.isolation_days)
+        if isolation_days > 0 and self.width >= 2 and not params.well_mixed:
+            world.barrier_x = self.width // 2
+            experiment.secondary_contact_day = isolation_days
+
+        current_day = 0
+        days = self.days
+        if display is not None:
+            display.begin_experiment(self.experiment_label)
+            self._draw_frame(display, world, current_day, all_insects, delay)
+
+        stop_reason = ""
+        fixation_streak = 0
+        fixation_reached = False
+        fixation_reached_day: int | None = None
+        post_fixation_days = max(
+            0, int(params.post_fixation_days)
+        )
+        post_fixation_remaining = 0
+        bottleneck_period = int(params.bottleneck_period)
+
+        while True:
+            experiment.current_fitness_factor = self._fitness_factor(current_day)
+            world.barrier_active = current_day < isolation_days
+
+            # --- Count current infection status by sex --------------------
+            total = len(all_insects)
+            (
+                infected_males,
+                infected_females,
+                males_total,
+                females_total,
+                infected_insects,
+            ) = self._count_infections(all_insects)
+            infected_count = infected_males + infected_females
+
+            # --- Stop conditions ------------------------------------------
+            if total == 0 or infected_count == 0:
+                stop_reason = "eradicated"
+                break
+
+            prevalence = infected_count / total
+
+            if prevalence >= self.fixation_threshold:
+                fixation_streak += 1
+                if (
+                    fixation_streak >= self.fixation_window
+                    and not fixation_reached
+                ):
+                    fixation_reached = True
+                    fixation_reached_day = current_day
+                    stop_reason = (
+                        "fixation" if infected_count == total else "near_fixation"
+                    )
+                    # background/notes/2024-08-08.md: once fixation is reached
+                    # there is little CI selection left, so CI loci may decay
+                    # or cycle.  --post-fixation-days keeps recording after
+                    # the fixation criterion for that many extra days; 0
+                    # preserves the immediate stop.
+                    if post_fixation_days <= 0:
+                        break
+                    post_fixation_remaining = post_fixation_days
+            else:
+                fixation_streak = 0
+
+            if current_day >= days:
+                if not fixation_reached:
+                    stop_reason = "day_limit"
+                break
+
+            # --- Record daily population and trait statistics -------------
+            self._record_daily_stats(
+                world,
+                all_insects,
+                infected_insects,
+                total,
+                prevalence,
+                infected_males,
+                infected_females,
+                males_total,
+                females_total,
+            )
+
+            # --- Advance one day ------------------------------------------
+            self._insect_day(all_insects, world, current_day)
+
+            if (
+                bottleneck_period > 0
+                and (current_day + 1) % bottleneck_period == 0
+            ):
+                self._apply_bottleneck(world)
+
+            all_insects = self._regulate_population(world, all_insects)
+            current_day += 1
+            self._draw_frame(display, world, current_day, all_insects, delay)
+
+            if fixation_reached and post_fixation_remaining > 0:
+                post_fixation_remaining -= 1
+                if post_fixation_remaining <= 0:
+                    break
+
+        return self._finalize_experiment(
+            world, display, all_insects, stop_reason, current_day,
+            fixation_reached_day,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Console rendering
@@ -4639,7 +5288,7 @@ _EXIT_ALT_SCREEN = "\x1b[?1049l"
 _HIDE_CURSOR = "\x1b[?25l"
 _SHOW_CURSOR = "\x1b[?25h"
 
-# Match the colours used by the web map editor/canvas.
+# Terminal colour palette for terrain.
 _TERRAIN_COLORS = {
     "grass": (34, 139, 34),  # ForestGreen
     "water": (0, 206, 209),  # DarkTurquoise
@@ -4863,6 +5512,59 @@ def _parse_int_list(value: str, option: str) -> list[int]:
     return result
 
 
+def _parse_cif_type_list(value, option: str = "--module-types") -> tuple[str, ...]:
+    """Parse a comma-separated list of cif Types I-V (Martinez et al. 2020)."""
+    if value is None or value == "" or value == ():
+        return ()
+    if isinstance(value, (list, tuple)):
+        raw_parts = value
+    else:
+        raw_parts = str(value).split(",")
+    result: list[str] = []
+    for part in raw_parts:
+        part = str(part).strip().upper()
+        if part == "":
+            continue
+        if part not in CIF_TYPES:
+            raise argparse.ArgumentTypeError(
+                f"{option}: '{part}' is not one of {', '.join(CIF_TYPES)}."
+            )
+        result.append(part)
+    return tuple(result)
+
+
+def _parse_module_activities(
+    value, option: str = "--module-activities"
+) -> tuple[float, ...]:
+    """Parse per-module initial catalytic activities (each in [0, 1])."""
+    if value is None or value == "" or value == ():
+        return ()
+    if isinstance(value, (list, tuple)):
+        raw_parts = value
+    else:
+        raw_parts = str(value).split(",")
+    result: list[float] = []
+    for part in raw_parts:
+        if isinstance(part, (int, float)):
+            parsed = float(part)
+        else:
+            text = str(part).strip()
+            if text == "":
+                continue
+            try:
+                parsed = float(text)
+            except ValueError as exc:
+                raise argparse.ArgumentTypeError(
+                    f"{option}: '{text}' is not a valid number."
+                ) from exc
+        if parsed < 0.0 or parsed > 1.0:
+            raise argparse.ArgumentTypeError(
+                f"{option}: activity must be between 0 and 1 (got {parsed})."
+            )
+        result.append(parsed)
+    return tuple(result)
+
+
 def _origin_run_record(
     experiment: "Experiment",
     hypothesis: str,
@@ -4876,7 +5578,10 @@ def _origin_run_record(
     (``fixationReachedDay``), so exact fixation and near-fixation are both
     counted as fixed; the ``exactFixation`` flag keeps them distinguishable.
     ``completeFinalFrequency`` isolates how much of the final population
-    carries a recruited, CI-capable complex rather than a solo gene.
+    carries a recruited complex (``taPhase == "complex"``) rather than a
+    solo gene.  ``functionalCiFinalFrequency`` additionally requires that the
+    complex still has functional toxin and antitoxin loci, so post-fixation
+    cif pseudogenization (Martinez et al. 2020) is not counted as intact CI.
     """
     complete_ids = {
         metadata.get("strainId")
@@ -4911,6 +5616,9 @@ def _origin_run_record(
         "recruited": experiment.recruitment_events > 0,
         "recruitmentDay": experiment.recruitment_day,
         "completeFinalFrequency": complete_frequency,
+        "functionalCiFinalFrequency": (
+            experiment.final_ci_functional_frequency()
+        ),
     }
 
 
@@ -5002,6 +5710,15 @@ def _summarize_origin_records(records: list[dict[str, object]]) -> dict:
                 if rows
                 else None
             ),
+            "meanFunctionalCiFinalFrequency": (
+                sum(
+                    row.get("functionalCiFinalFrequency", 0.0)
+                    for row in rows
+                )
+                / len(rows)
+                if rows
+                else None
+            ),
         }
 
     # Pair rows by their matched-trial id when available, otherwise by the
@@ -5069,7 +5786,7 @@ def _format_origin_summary(summary: dict) -> str:
     }
     lines = [
         "Toxin-first vs antitoxin-first origin summary",
-        "Origin            Runs  Fixed  Exact  Near  Recruited  Mean day  Mean final prev  Complete freq",
+        "Origin            Runs  Fixed  Exact  Near  Recruited  Mean day  Mean final prev  Complete freq  Func CI",
     ]
     for key, name in names.items():
         stats = summary["hypotheses"][key]
@@ -5088,11 +5805,17 @@ def _format_origin_summary(summary: dict) -> str:
             if stats["meanCompleteFinalFrequency"] is None
             else f"{stats['meanCompleteFinalFrequency']:.3f}"
         )
+        functional_ci_value = stats.get("meanFunctionalCiFinalFrequency")
+        functional_ci = (
+            "n/a"
+            if functional_ci_value is None
+            else f"{functional_ci_value:.3f}"
+        )
         lines.append(
             f"{name:<17} {stats['runs']:>4}  {stats['fixed']:>5}  "
             f"{stats['exactFixation']:>5}  {stats['nearFixation']:>4}  "
             f"{stats['recruited']:>9}  {mean_day:>8}  {mean_prev:>16}  "
-            f"{complete:>13}"
+            f"{complete:>13}  {functional_ci:>8}"
         )
     paired = summary["paired"]
     lines.append(
@@ -5111,10 +5834,294 @@ def _format_origin_summary(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def _validate_range(values: list[float], low: float, high: float, label: str) -> None:
+def _validate_range(
+    values: list[float],
+    low: float | None,
+    high: float | None,
+    label: str,
+) -> None:
     for value in values:
-        if value < low or value > high:
-            raise ValueError(f"{label} must be between {low} and {high} (got {value}).")
+        if value is None:
+            continue
+        if low is not None and value < low:
+            raise ValueError(
+                f"{label} must be between {low} and {high} (got {value})."
+                if high is not None
+                else f"{label} must be at least {low} (got {value})."
+            )
+        if high is not None and value > high:
+            if low is not None:
+                raise ValueError(
+                    f"{label} must be between {low} and {high} (got {value})."
+                )
+            raise ValueError(
+                f"{label} must be at most {high} (got {value})."
+            )
+
+
+class ResolvedParameters(NamedTuple):
+    """Validated CLI/preset values plus the comma-separated sweep axes."""
+
+    values: dict[str, object]
+    infected_males: list[float]
+    infected_females: list[float]
+    ci_kill_rates: list[float]
+    ci_rescue_rates: list[float]
+    relative_fecundities: list[float]
+    maternal_transmissions: list[float]
+    relative_survivals: list[float]
+    mutation_rates: list[float]
+    binding_affinities: list[float]
+    lock_key_bits_values: list[int]
+    origin_effects: list[float]
+    module_types: tuple[str, ...]
+    module_activities: tuple[float, ...]
+
+
+def _resolve_cli_options(args, preset: dict[str, object]) -> dict[str, object]:
+    values: dict[str, object] = {}
+    for option in SCALAR_OPTIONS:
+        kind = _opt_kind(option)
+        if kind == "flag":
+            values[option.name] = bool(
+                getattr(args, option.name)
+                or preset.get(option.name, option.default)
+            )
+            continue
+        raw = getattr(args, option.name)
+        if raw is None:
+            raw = preset.get(option.name, option.default)
+        if raw is None:
+            values[option.name] = None
+        elif kind == "int":
+            values[option.name] = int(raw)
+        elif kind == "float":
+            values[option.name] = float(raw)
+        else:
+            values[option.name] = str(raw)
+    return values
+
+
+def _validate_parameters(resolved: ResolvedParameters) -> None:
+    values = resolved.values
+    for option in SCALAR_OPTIONS:
+        value = values[option.name]
+        if option.choices is not None:
+            if value not in option.choices:
+                raise ValueError(
+                    f"{option.name} must be one of {', '.join(option.choices)}."
+                )
+        elif _opt_kind(option) in ("int", "float"):
+            _validate_range(
+                [value],
+                option.low,
+                option.high,
+                option.name.replace("_", " ").capitalize(),
+            )
+
+    _validate_range(
+        resolved.infected_males, 0.0, 1.0, "Infected male fraction"
+    )
+    _validate_range(
+        resolved.infected_females, 0.0, 1.0, "Infected female fraction"
+    )
+    _validate_range(
+        resolved.ci_kill_rates, 0.0, 1.0, "CI kill rate"
+    )
+    _validate_range(
+        resolved.ci_rescue_rates, 0.0, 1.0, "CI rescue rate"
+    )
+    _validate_range(
+        resolved.relative_fecundities,
+        0.0,
+        MAX_RELATIVE_FECUNDITY,
+        "Relative fecundity",
+    )
+    _validate_range(
+        resolved.maternal_transmissions,
+        0.0,
+        1.0,
+        "Maternal transmission",
+    )
+    _validate_range(
+        resolved.relative_survivals,
+        0.0,
+        MAX_RELATIVE_SURVIVAL,
+        "Relative survival",
+    )
+    _validate_range(resolved.mutation_rates, 0.0, 1.0, "Mutation rate")
+    _validate_range(
+        resolved.binding_affinities,
+        0.0,
+        MAX_BINDING_AFFINITY,
+        "Binding affinity",
+    )
+    for bits in resolved.lock_key_bits_values:
+        if bits < 1 or bits > MAX_LOCK_KEY_BITS:
+            raise ValueError(
+                f"Lock-key bits must be between 1 and {MAX_LOCK_KEY_BITS}."
+            )
+
+    toxin_pairs = int(values["toxin_pairs"])
+    if len(resolved.module_types) > toxin_pairs:
+        raise ValueError("module_types must not exceed toxin_pairs.")
+    if len(resolved.module_activities) > toxin_pairs:
+        raise ValueError("module_activities must not exceed toxin_pairs.")
+    if int(values["cin_modules"]) > toxin_pairs:
+        raise ValueError("cin_modules must not exceed toxin_pairs.")
+    if int(values["isolation_days"]) > 0 and (
+        bool(values["well_mixed"]) or int(values["width"]) < 2
+    ):
+        raise ValueError(
+            "isolation_days needs a spatial world at least 2 cells wide "
+            "(not --well-mixed)."
+        )
+    if (
+        float(values["seasonal_period"]) <= 0.0
+        or float(values["temperature_period"]) <= 0.0
+    ):
+        raise ValueError("Seasonal/temperature periods must be positive.")
+    if not (0.0 < float(values["fixation_threshold"]) <= 1.0):
+        raise ValueError("Fixation threshold must be in (0, 1].")
+    if int(values["fixation_window"]) < 1:
+        raise ValueError("Fixation window must be at least 1 day.")
+    _validate_range(
+        resolved.origin_effects,
+        0.0,
+        1.0,
+        "Origin environmental benefit",
+    )
+
+
+def _resolve_parameters(args, preset: dict[str, object], parser) -> ResolvedParameters:
+    try:
+        scalar_values = _resolve_cli_options(args, preset)
+        ta_origin = str(scalar_values["ta_origin"])
+        infected_males = _parse_float_list(
+            args.infected_males, "--infected-males"
+        )
+        infected_females = _parse_float_list(
+            args.infected_females, "--infected-females"
+        )
+        ci_kill_rates = (
+            [preset["ci_kill_rate"]]
+            if args.ci_kill_rate is None
+            else _parse_float_list(args.ci_kill_rate, "--ci-kill-rate")
+        )
+        ci_rescue_rates = (
+            [preset["ci_rescue_rate"]]
+            if args.ci_rescue_rate is None
+            else _parse_float_list(args.ci_rescue_rate, "--ci-rescue-rate")
+        )
+        relative_fecundities = (
+            [preset["relative_fecundity"]]
+            if args.relative_fecundity is None
+            else _parse_float_list(
+                args.relative_fecundity, "--relative-fecundity"
+            )
+        )
+        maternal_transmissions = (
+            [preset["maternal_transmission_rate"]]
+            if args.maternal_transmission is None
+            else _parse_float_list(
+                args.maternal_transmission, "--maternal-transmission"
+            )
+        )
+        relative_survivals = (
+            [preset["relative_survival"]]
+            if args.relative_survival is None
+            else _parse_float_list(
+                args.relative_survival, "--relative-survival"
+            )
+        )
+        mutation_rates = (
+            [float(preset.get("mutation_rate", DEFAULT_MUTATION_RATE))]
+            if args.mutation_rate is None
+            else _parse_float_list(args.mutation_rate, "--mutation-rate")
+        )
+        binding_affinities = (
+            [
+                float(
+                    preset.get("binding_affinity", DEFAULT_BINDING_AFFINITY)
+                )
+            ]
+            if args.binding_affinity is None
+            else _parse_float_list(
+                args.binding_affinity, "--binding-affinity"
+            )
+        )
+        lock_key_bits_values = (
+            [int(preset.get("lock_key_bits", DEFAULT_LOCK_KEY_BITS))]
+            if args.lock_key_bits is None
+            else _parse_int_list(args.lock_key_bits, "--lock-key-bits")
+        )
+        if ta_origin == "none":
+            origin_effects = [0.0]
+        else:
+            effect_source = (
+                args.ta_origin_effect
+                if args.ta_origin_effect is not None
+                else preset.get("ta_origin_effects", [0.15, 0.30])
+            )
+            origin_effects = _parse_float_list(
+                effect_source, "--ta-origin-effect"
+            )
+        module_type_source = (
+            args.module_types
+            if args.module_types is not None
+            else preset.get("module_types", "")
+        )
+        module_types = _parse_cif_type_list(
+            module_type_source, "--module-types"
+        )
+        module_activity_source = (
+            args.module_activities
+            if args.module_activities is not None
+            else preset.get("module_activities", "")
+        )
+        module_activities = _parse_module_activities(
+            module_activity_source, "--module-activities"
+        )
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
+        raise
+
+    resolved = ResolvedParameters(
+        values=scalar_values,
+        infected_males=infected_males,
+        infected_females=infected_females,
+        ci_kill_rates=ci_kill_rates,
+        ci_rescue_rates=ci_rescue_rates,
+        relative_fecundities=relative_fecundities,
+        maternal_transmissions=maternal_transmissions,
+        relative_survivals=relative_survivals,
+        mutation_rates=mutation_rates,
+        binding_affinities=binding_affinities,
+        lock_key_bits_values=lock_key_bits_values,
+        origin_effects=origin_effects,
+        module_types=module_types,
+        module_activities=module_activities,
+    )
+    try:
+        _validate_parameters(resolved)
+    except ValueError as exc:
+        parser.error(str(exc))
+        raise
+    return resolved
+
+
+def _opt_kind(option: _Opt) -> str:
+    if option.kind is not None:
+        return option.kind
+    if option.choices is not None:
+        return "choice"
+    if isinstance(option.default, bool):
+        return "flag"
+    if isinstance(option.default, int):
+        return "int"
+    if isinstance(option.default, float):
+        return "float"
+    return "str"
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -5138,17 +6145,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "turelli-simulans (Fine 1978 / Turelli 1994); wild-mutualist, "
             "colony-ci, coinfection (Turelli et al. 2022; Driscoll et al. "
             "2020; Rankin et al. 2012); wpip-repertoire (2024 cid-repertoire "
-            "microevolution); ta-origin (paired toxin-first vs antitoxin-first "
-            f"study). Default: {DEFAULT_PRESET}."
-        ),
-    )
-    parser.add_argument(
-        "--days",
-        type=int,
-        default=None,
-        help=(
-            "Maximum number of simulated days (default: preset value, "
-            f"otherwise {DEFAULT_DAYS})."
+            "microevolution); cif-turnover (Martinez et al. 2020); "
+            "wyak-hypomorph (Beckmann et al. 2021); ta-origin (paired "
+            f"toxin-first vs antitoxin-first study). Default: {DEFAULT_PRESET}."
         ),
     )
     parser.add_argument(
@@ -5215,13 +6214,23 @@ def build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--toxin-pairs",
-        type=int,
+        "--module-types",
         default=None,
         help=(
-            "Number of toxin-antitoxin pairs per strain "
-            f"(1-{MAX_TOXIN_PAIRS}, default {DEFAULT_TOXIN_PAIRS}; "
-            "background/notes/2026_01_20.md)."
+            "Comma-separated cif Types I-V assigned to the toxin-antitoxin "
+            "modules in order; unspecified modules default to Type I (cid) "
+            "or Type IV (cin).  Recombination is restricted to modules of "
+            "the same Type (Martinez et al. 2020)."
+        ),
+    )
+    parser.add_argument(
+        "--module-activities",
+        default=None,
+        help=(
+            "Comma-separated initial catalytic activities (0-1) for the "
+            "toxin-antitoxin modules in order; unspecified modules default "
+            "to 1.0.  A V875L-like DUB hypomorph is ~0.42 (Beckmann et al. "
+            "2021, PNAS 118:e2113271118)."
         ),
     )
     parser.add_argument(
@@ -5234,288 +6243,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--biotin-provisioning",
-        type=float,
-        default=None,
-        help=(
-            "Nutritional provisioning benefit (Driscoll et al. 2020 wCfeT "
-            "BOOM operon); larger effect in resource-poor cells. Default from preset."
-        ),
-    )
-    parser.add_argument(
-        "--metabolic-cost",
-        type=float,
-        default=None,
-        help="Metabolic cost subtracted from infected-female fecundity. Default from preset.",
-    )
-    parser.add_argument(
-        "--ovarian-tropism",
-        type=float,
-        default=None,
-        help="Ovarian tropism scaling maternal transmission (Driscoll et al. 2020).",
-    )
-    parser.add_argument(
-        "--somatic-tropism",
-        type=float,
-        default=None,
-        help="Somatic tropism scaling CI induction and horizontal transfer (Driscoll et al. 2020).",
-    )
-    parser.add_argument(
-        "--toxin-state",
-        choices=("functional", "degraded", "absent"),
-        default=None,
-        help="CI toxin locus state (Turelli et al. 2022 CI loss; Driscoll et al. 2020).",
-    )
-    parser.add_argument(
-        "--antitoxin-state",
-        choices=("functional", "degraded", "absent"),
-        default=None,
-        help="CI antitoxin locus state.",
-    )
-    parser.add_argument(
-        "--ci-loss-rate",
-        type=float,
-        default=None,
-        help="Per-birth probability a functional toxin locus degrades to a non-CI state (Turelli et al. 2022).",
-    )
-    parser.add_argument(
-        "--lgt-rate",
-        type=float,
-        default=None,
-        help="Per-day lateral gene transfer rate between co-infecting strains and host antidote capture (Driscoll et al. 2020).",
-    )
-    parser.add_argument(
-        "--horizontal-transmission-rate",
-        type=float,
-        default=None,
-        help="Per-day host-to-host horizontal transmission rate for somatic-tropic strains (Driscoll et al. 2020).",
-    )
-    parser.add_argument(
-        "--ci-age-decay-rate",
-        type=float,
-        default=None,
-        help="Per-day CI decay after male maturity (Turelli et al. 2022).",
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=None,
-        help="Mean temperature for context-dependent CI (default 25 C).",
-    )
-    parser.add_argument(
-        "--temperature-amplitude",
-        type=float,
-        default=None,
-        help="Seasonal temperature amplitude for context-dependent CI.",
-    )
-    parser.add_argument(
-        "--temperature-period",
-        type=float,
-        default=None,
-        help="Seasonal temperature period in days (default 365).",
-    )
-    parser.add_argument(
-        "--ci-temperature-sensitivity",
-        type=float,
-        default=None,
-        help="Fractional CI change per 10 C deviation from 25 C (Turelli et al. 2022).",
-    )
-    parser.add_argument(
-        "--fitness-cv",
-        type=float,
-        default=None,
-        help="Coefficient of variation for daily lognormal F fluctuations (Turelli et al. 2022 use ~0.4).",
-    )
-    parser.add_argument(
-        "--seasonal-amplitude",
-        type=float,
-        default=None,
-        help="Amplitude of seasonal F modulation (0 disables).",
-    )
-    parser.add_argument(
-        "--seasonal-period",
-        type=float,
-        default=None,
-        help="Seasonal period in days (default 365).",
-    )
-    parser.add_argument(
-        "--host-antidote-rate",
-        type=float,
-        default=None,
-        help="Fraction of founders carrying a host chromosomal CI antidote (Driscoll et al. 2020; Rankin et al. 2012).",
-    )
-    parser.add_argument(
-        "--host-antidote-cost",
-        type=float,
-        default=None,
-        help="Fecundity cost of carrying a host antidote (Rankin et al. 2012 cost c/y_c).",
-    )
-    parser.add_argument(
-        "--founder-strain-count",
-        type=int,
-        default=None,
-        help="Number of distinct Wolbachia founder strains seeded (co-infection scenarios).",
-    )
-    parser.add_argument(
-        "--migration-rate",
-        type=float,
-        default=None,
-        help="Probability an insect performs its daily movement pass (1.0 = original model).",
-    )
-    parser.add_argument(
-        "--bottleneck-period",
-        type=int,
-        default=None,
-        help="Days between colony bottlenecks (0 disables; Driscoll et al. 2020 colony contrast).",
-    )
-    parser.add_argument(
-        "--bottleneck-survival",
-        type=float,
-        default=None,
-        help="Fraction of each cell surviving a bottleneck (0-1).",
-    )
-    parser.add_argument(
-        "--well-mixed",
-        action="store_true",
-        help="Use one global mating pool and global carrying capacity (Turelli et al. 2022 finite-N comparison).",
-    )
-    parser.add_argument(
-        "--infected-male-count",
-        type=int,
-        default=None,
-        help="Exact number of initially infected males instead of --infected-males fraction.",
-    )
-    parser.add_argument(
-        "--infected-female-count",
-        type=int,
-        default=None,
-        help="Exact number of initially infected females (e.g. 1 for a single-founder introduction).",
-    )
-    parser.add_argument(
         "--mutation-rate",
         default=None,
         help=(
             "Comma-separated per-trait mutation probability per birth. "
             f"Default: {DEFAULT_MUTATION_RATE:g} (fixed traits, matching the "
             "analytical Fine/Turelli models)."
-        ),
-    )
-    parser.add_argument(
-        "--max-clutches",
-        type=int,
-        default=None,
-        help=(
-            "Maximum broods per female (default "
-            f"{DEFAULT_MAX_CLUTCHES}; 0 disables the cap; "
-            "background/notes/2026_03_31.md)."
-        ),
-    )
-    parser.add_argument(
-        "--cooldown-jitter",
-        type=int,
-        default=None,
-        help=(
-            "Maximum +/- days of random jitter added to the 4-day brood "
-            f"cooldown (default {DEFAULT_COOLDOWN_JITTER})."
-        ),
-    )
-    parser.add_argument(
-        "--host-inheritance-noise",
-        type=float,
-        default=None,
-        help=(
-            "Uniform +/- noise added to midparent host-quality inheritance "
-            f"(default {DEFAULT_HOST_INHERITANCE_NOISE:g}; "
-            "background/notes/2026_03_31.md)."
-        ),
-    )
-    parser.add_argument(
-        "--host-survival-coupling",
-        type=float,
-        default=None,
-        help=(
-            "0-1 coupling of host baseline quality to adult survival "
-            f"(default {DEFAULT_HOST_SURVIVAL_COUPLING:g})."
-        ),
-    )
-    parser.add_argument(
-        "--post-fixation-days",
-        type=int,
-        default=None,
-        help=(
-            "Continue recording for this many days after fixation/near-fixation "
-            f"is detected (default {DEFAULT_POST_FIXATION_DAYS}; "
-            "background/notes/2024-08-08.md)."
-        ),
-    )
-    parser.add_argument(
-        "--trend-csv",
-        default=None,
-        help=(
-            "Optional CSV path for prevalence/CI/trait trends. Use {index} "
-            "for multi-experiment grids (otherwise an index suffix is added)."
-        ),
-    )
-    parser.add_argument(
-        "--trend-svg",
-        default=None,
-        help=(
-            "Optional SVG path for a dependency-free fixation-curve graph. "
-            "Use {index} for multi-experiment grids."
-        ),
-    )
-    parser.add_argument(
-        "--mating-mode",
-        choices=("random", "tournament"),
-        default="random",
-        help="Mate choice: random (Fine/Turelli default) or baseline-fitness tournament.",
-    )
-    parser.add_argument(
-        "--population-control",
-        choices=("random", "fitness"),
-        default="random",
-        help=(
-            "Carrying-capacity thinning: random neutral culling (default, used "
-            "for comparison with analytical models) or keep highest baseline-fitness hosts."
-        ),
-    )
-    parser.add_argument(
-        "--fixation-threshold",
-        type=float,
-        default=DEFAULT_FIXATION_THRESHOLD,
-        help=(
-            "Prevalence (0-1] counted as fixation/near-fixation "
-            f"(default: {DEFAULT_FIXATION_THRESHOLD})."
-        ),
-    )
-    parser.add_argument(
-        "--fixation-window",
-        type=int,
-        default=DEFAULT_FIXATION_WINDOW,
-        help=(
-            "Consecutive days prevalence must stay at/above --fixation-threshold "
-            f"before stopping (default: {DEFAULT_FIXATION_WINDOW})."
-        ),
-    )
-    parser.add_argument(
-        "--repeats",
-        type=int,
-        default=None,
-        help=(
-            "Number of times to run each parameter combination; in a paired "
-            "origin study this is the number of paired seeds per benefit "
-            "level (default: preset value, otherwise 1)."
-        ),
-    )
-    parser.add_argument(
-        "--ta-origin",
-        choices=("none", "toxin-first", "antitoxin-first", "both"),
-        default=None,
-        help=(
-            "Toxin-first / antitoxin-first origin mode (Rankin et al. 2012). "
-            "'both' runs a paired study and prints which hypothesis fixed "
-            "more often; 'none' disables the origin stage. Default comes "
-            "from --preset (ta-origin defaults to 'both')."
         ),
     )
     parser.add_argument(
@@ -5529,72 +6262,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Optional random seed for reproducible runs.",
-    )
-    parser.add_argument(
-        "--width",
-        type=int,
-        default=None,
-        help=(
-            "World width in cells (default: preset value, otherwise "
-            f"{DEFAULT_WIDTH})."
-        ),
-    )
-    parser.add_argument(
-        "--height",
-        type=int,
-        default=None,
-        help=(
-            "World height in cells (default: preset value, otherwise "
-            f"{DEFAULT_HEIGHT})."
-        ),
-    )
-    parser.add_argument(
-        "--carrying-capacity",
-        type=int,
-        default=None,
-        help=(
-            "Insects per cell (default: preset value, otherwise "
-            f"{DEFAULT_CARRYING_CAPACITY})."
-        ),
-    )
-    parser.add_argument(
-        "--terrain-file",
-        default=None,
-        help=(
-            "Optional JSON matrix of terrain ('grass', 'water', 'mountain' or "
-            "map-editor colour names). Default: generate a random map like the web app."
-        ),
-    )
-    parser.add_argument(
-        "--display",
-        choices=("auto", "always", "never"),
-        default=None,
-        help=(
-            "Display the coloured ■ grid: auto = live in-place animation in a "
-            "terminal and a final snapshot when redirected, always = same as "
-            "auto, never = no grid. Default comes from --preset (paired "
-            "origin studies always use compact output)."
-        ),
-    )
-    parser.add_argument(
-        "--delay",
-        type=float,
-        default=0.1,
-        help="Seconds to wait between live frames (default: 0.1, matching the web app).",
-    )
-    parser.add_argument(
         "--no-color",
         action="store_true",
-        help="Render the ■ grid without ANSI colours.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=".",
-        help="Directory for experiment_*.json output files (default: current directory).",
+        help="Render the ? grid without ANSI colours.",
     )
     parser.add_argument(
         "--no-save",
@@ -5606,22 +6276,403 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not store migration patterns (saves memory on long runs).",
     )
-    # Repertoire / density / expression options (see NATURE_OPTIONS).
-    for option in NATURE_OPTIONS:
+    # Every scalar option is declared once in SCALAR_OPTIONS.
+    for option in SCALAR_OPTIONS:
         flag = "--" + option.name.replace("_", "-")
+        kind = _opt_kind(option)
+        if kind == "flag":
+            parser.add_argument(flag, action="store_true", help=option.help)
+            continue
+        help_text = option.help
+        if (
+            kind in ("float", "int")
+            and option.low is not None
+            and option.high is not None
+            and "default" not in help_text.lower()
+        ):
+            help_text += (
+                f" (default {option.default:g}; range "
+                f"{option.low:g}-{option.high:g})."
+            )
         if option.choices is not None:
             parser.add_argument(
-                flag, choices=option.choices, default=None, help=option.help
+                flag, choices=option.choices, default=None, help=help_text
             )
         else:
+            arg_type = {"int": int, "float": float, "str": str}[kind]
             parser.add_argument(
-                flag,
-                type=type(option.default),
-                default=None,
-                help=f"{option.help} (default {option.default:g}; range "
-                f"{option.low:g}-{option.high:g}).",
+                flag, type=arg_type, default=None, help=help_text
             )
     return parser
+
+
+class RunSpec(NamedTuple):
+    """One concrete simulation run before execution."""
+
+    combination: tuple[
+        float, float, float, float, float, float, float, float, float, int
+    ]
+    hypothesis: str
+    effect: float
+    seed: int | None
+    pair_id: int | None
+    repeat: int
+    terrain: list[list[str]]
+
+
+def _utc_timestamp() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+        .replace(":", "-")
+    )
+
+
+def _unique_output_path(
+    output_dir: str, base_name: str, extension: str = ".json"
+) -> str:
+    path = os.path.join(output_dir, base_name + extension)
+    counter = 1
+    while os.path.exists(path):
+        path = os.path.join(
+            output_dir, f"{base_name}_{counter}{extension}"
+        )
+        counter += 1
+    return path
+
+
+def _build_run_specs(
+    resolved: ResolvedParameters,
+    shared_terrain: list[list[str]] | None,
+) -> list[RunSpec]:
+    values = resolved.values
+    width = int(values["width"])
+    height = int(values["height"])
+    repeats = int(values["repeats"])
+    ta_origin = str(values["ta_origin"])
+    seed = values["seed"]
+    base_combinations = list(
+        itertools.product(
+            resolved.infected_males,
+            resolved.infected_females,
+            resolved.ci_kill_rates,
+            resolved.ci_rescue_rates,
+            resolved.relative_fecundities,
+            resolved.maternal_transmissions,
+            resolved.relative_survivals,
+            resolved.mutation_rates,
+            resolved.binding_affinities,
+            resolved.lock_key_bits_values,
+        )
+    )
+
+    # Build explicit run specifications.  Legacy/single runs preserve the old
+    # ordering and one continuous RNG stream.  A paired origin study derives a
+    # seed per matched pair, regenerates the terrain under that seed, and runs
+    # both hypotheses from the same seed, resource map and initial hosts.
+    run_specs: list[RunSpec] = []
+    if ta_origin == "both":
+        study_seed = int(seed) if seed is not None else 1
+        pair_id = 0
+        for combination in base_combinations:
+            for repeat_index in range(repeats):
+                for effect in resolved.origin_effects:
+                    pair_seed = study_seed + pair_id
+                    if shared_terrain is None:
+                        random.seed(pair_seed)
+                        trial_terrain = generate_terrain(width, height)
+                    else:
+                        trial_terrain = shared_terrain
+                    for hypothesis in ("toxin-first", "antitoxin-first"):
+                        run_specs.append(
+                            RunSpec(
+                                combination=combination,
+                                hypothesis=hypothesis,
+                                effect=effect,
+                                seed=pair_seed,
+                                pair_id=pair_id,
+                                repeat=repeat_index,
+                                terrain=trial_terrain,
+                            )
+                        )
+                    pair_id += 1
+    else:
+        if shared_terrain is None:
+            shared_terrain = generate_terrain(width, height)
+        for repeat_index in range(repeats):
+            for combination in base_combinations:
+                if ta_origin in ("toxin-first", "antitoxin-first"):
+                    for effect in resolved.origin_effects:
+                        run_specs.append(
+                            RunSpec(
+                                combination=combination,
+                                hypothesis=ta_origin,
+                                effect=effect,
+                                seed=None,
+                                pair_id=None,
+                                repeat=repeat_index,
+                                terrain=shared_terrain,
+                            )
+                        )
+                else:
+                    run_specs.append(
+                        RunSpec(
+                            combination=combination,
+                            hypothesis="none",
+                            effect=0.0,
+                            seed=None,
+                            pair_id=None,
+                            repeat=repeat_index,
+                            terrain=shared_terrain,
+                        )
+                    )
+    return run_specs
+
+
+def _build_experiment(
+    preset_name: str,
+    resolved: ResolvedParameters,
+    spec: RunSpec,
+    index: int,
+    total: int,
+) -> tuple[Experiment, SimulationEngine]:
+    """Construct the experiment record, parameters and engine for one run."""
+    values = resolved.values
+    (
+        infected_male,
+        infected_female,
+        ci_kill_rate,
+        ci_rescue_rate,
+        relative_fecundity,
+        maternal_transmission,
+        relative_survival,
+        mutation_rate,
+        binding_affinity,
+        lock_key_bits,
+    ) = spec.combination
+    hypothesis = spec.hypothesis
+    effect = spec.effect
+
+    # Map the unified origin benefit onto the hypothesis-specific direct-effect
+    # term.  The opposite term stays zero so a recruited partner does not add
+    # a second, unearned environmental advantage.
+    run_values = {
+        option.name: values[option.name]
+        for option in SCALAR_OPTIONS
+        if option.scientific
+    }
+    if hypothesis == "toxin-first":
+        run_values["toxin_environment_effect"] = effect
+        run_values["antitoxin_environment_benefit"] = 0.0
+    elif hypothesis == "antitoxin-first":
+        run_values["toxin_environment_effect"] = 0.0
+        run_values["antitoxin_environment_benefit"] = effect
+
+    # Experiment stores configuration plus time series/diagnostics.
+    experiment = Experiment(
+        infected_male,
+        infected_female,
+        ci_kill_rate,
+        ci_rescue_rate,
+        relative_fecundity,
+        maternal_transmission,
+        relative_survival,
+    )
+    experiment.preset = preset_name
+    experiment.ta_origin_hypothesis = hypothesis
+    experiment.ta_origin_effect = effect
+    scenario_parameters = {
+        "mutationRate": mutation_rate,
+        "bindingAffinity": binding_affinity,
+        "lockKeyBits": lock_key_bits,
+        "moduleTypes": list(resolved.module_types),
+        "moduleActivities": list(resolved.module_activities),
+        "taOrigin": hypothesis,
+        "taOriginEffect": effect,
+    }
+    scenario_parameters.update(
+        {_camel(name): value for name, value in run_values.items()}
+    )
+    experiment.scenario_parameters = scenario_parameters
+
+    # Analytical single-strain expectation from Turelli (1994) for this
+    # parameter set.  Fine's relative survival beta enters the effective
+    # relative fecundity as F*beta (Fine's recursion contains the product
+    # alpha*beta), so the equilibrium helper is evaluated with F_effective =
+    # F * beta.  These values provide an immediate sanity check in the JSON:
+    # starting prevalence should increase above predictedThreshold and
+    # approach predictedEquilibrium.
+    p_unstable, p_stable = turelli_equilibria(
+        relative_fecundity * relative_survival,
+        1.0 - maternal_transmission,
+        1.0 - ci_kill_rate,
+    )
+    experiment.predicted_threshold = p_unstable
+    experiment.predicted_equilibrium = p_stable
+
+    params = ExperimentParams(
+        ci_kill_rate=ci_kill_rate,
+        ci_rescue_rate=ci_rescue_rate,
+        relative_fecundity=relative_fecundity,
+        maternal_transmission_rate=maternal_transmission,
+        relative_survival=relative_survival,
+        mutation_rate=mutation_rate,
+        lock_key_bits=lock_key_bits,
+        module_types=resolved.module_types,
+        module_activities=resolved.module_activities,
+        binding_affinity=binding_affinity,
+        secondary_strain_config=PRESET_SECONDARY_STRAINS.get(preset_name),
+        ta_origin_hypothesis=hypothesis,
+        **run_values,
+    )
+    engine = SimulationEngine(
+        spec.terrain,
+        int(values["carrying_capacity"]),
+        experiment,
+        params,
+        mating_mode=str(values["mating_mode"]),
+        population_control=str(values["population_control"]),
+        fixation_threshold=float(values["fixation_threshold"]),
+        fixation_window=int(values["fixation_window"]),
+    )
+    engine.days = int(values["days"])
+    origin_label = (
+        f" | origin={hypothesis} z={effect:g}"
+        + (f" seed={spec.seed}" if spec.seed is not None else "")
+        if hypothesis != "none"
+        else ""
+    )
+    engine.experiment_label = (
+        f"Experiment {index}/{total} | "
+        f"start M={infected_male:g} F={infected_female:g} | "
+        f"preset={preset_name} F={relative_fecundity:g} "
+        f"d={maternal_transmission:g} s_h={ci_kill_rate:g} "
+        f"beta={relative_survival:g} mut={mutation_rate:g} "
+        f"binding={binding_affinity:g} bits={lock_key_bits}"
+        f"{origin_label}"
+    )
+    return experiment, engine
+
+
+def _print_run_start(
+    preset_name: str, spec: RunSpec, index: int, total: int
+) -> None:
+    (
+        infected_male,
+        infected_female,
+        ci_kill_rate,
+        ci_rescue_rate,
+        relative_fecundity,
+        maternal_transmission,
+        relative_survival,
+        mutation_rate,
+        binding_affinity,
+        lock_key_bits,
+    ) = spec.combination
+    hypothesis = spec.hypothesis
+    effect = spec.effect
+    print(
+        f"[{index}/{total}] Starting experiment: "
+        f"preset={preset_name}, "
+        f"infected males={infected_male:g}, females={infected_female:g}, "
+        f"F={relative_fecundity:g}, d={maternal_transmission:g}, "
+        f"ci_kill={ci_kill_rate:g}, rescue={ci_rescue_rate:g}, "
+        f"beta={relative_survival:g}"
+        + (
+            f", origin={hypothesis}, effect={effect:g}, "
+            f"seed={spec.seed}"
+            if hypothesis != "none"
+            else ""
+        ),
+        flush=True,
+    )
+
+
+def _print_run_finished(
+    experiment: Experiment, index: int, total: int
+) -> None:
+    final_infected = (
+        experiment.infection_ratio[-1]
+        if experiment.infection_ratio
+        else None
+    )
+    threshold_text = (
+        "n/a"
+        if experiment.predicted_threshold is None
+        else f"{experiment.predicted_threshold:.4f}"
+    )
+    equilibrium_text = (
+        "n/a"
+        if experiment.predicted_equilibrium is None
+        else f"{experiment.predicted_equilibrium:.4f}"
+    )
+    print(
+        f"[{index}/{total}] Finished ({experiment.stop_reason}) "
+        f"on day {experiment.simulation_length}; "
+        f"final infection ratio: "
+        f"{'n/a' if final_infected is None else f'{final_infected:.4f}'}; "
+        f"Turelli predicted threshold={threshold_text}, "
+        f"equilibrium={equilibrium_text}",
+        flush=True,
+    )
+
+
+def _write_run_outputs(
+    values: dict[str, object],
+    experiment: Experiment,
+    index: int,
+    total: int,
+    display: "ConsoleDisplay | None",
+    output_dir: str | None,
+) -> None:
+    trend_csv = values["trend_csv"]
+    if trend_csv:
+        trend_path = _trend_output_path(str(trend_csv), index, total)
+        write_trend_csv(experiment, trend_path)
+        if display is None:
+            print(f"Saved {trend_path}", flush=True)
+    trend_svg = values["trend_svg"]
+    if trend_svg:
+        trend_path = _trend_output_path(str(trend_svg), index, total)
+        write_trend_svg(experiment, trend_path)
+        if display is None:
+            print(f"Saved {trend_path}", flush=True)
+
+    if output_dir is not None:
+        timestamp = _utc_timestamp()
+        path = _unique_output_path(
+            output_dir, f"experiment_{timestamp}_{index:04d}"
+        )
+        if isinstance(experiment.migration_patterns, _DiscardArray):
+            experiment.migration_patterns = array("H")
+        write_experiment_json(experiment, path)
+        if display is None:
+            print(f"Saved {path}", flush=True)
+        elif display.live:
+            pass
+
+
+def _write_origin_summary(
+    origin_records: list[dict[str, object]], output_dir: str | None
+) -> None:
+    if not origin_records:
+        return
+    summary = _summarize_origin_records(origin_records)
+    print("\n" + _format_origin_summary(summary), flush=True)
+    if output_dir is not None:
+        timestamp = _utc_timestamp()
+        summary_path = os.path.join(
+            output_dir, f"origin_summary_{timestamp}.json"
+        )
+        with open(summary_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"summary": summary, "runs": origin_records},
+                handle,
+                indent=2,
+                allow_nan=False,
+            )
+        print(f"Saved {summary_path}", flush=True)
 
 
 def _ensure_utf8_stdout() -> None:
@@ -5637,294 +6688,22 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
     parser = build_argument_parser()
     args = parser.parse_args(argv)
-    preset = PRESETS[args.preset]
-    ta_origin = (
-        args.ta_origin
-        if args.ta_origin is not None
-        else str(preset.get("ta_origin", "none"))
-    )
+    preset_name = args.preset
+    preset = PRESETS[preset_name]
+    resolved = _resolve_parameters(args, preset, parser)
+    values = resolved.values
+    ta_origin = str(values["ta_origin"])
+    seed = values["seed"]
+    if seed is not None and ta_origin != "both":
+        random.seed(int(seed))
 
-    # ------------------------------------------------------------------
-    # Resolve comma-separated parameter lists.  Any option not supplied
-    # inherits the selected paper preset, so `--preset turelli-simulans`
-    # alone reproduces Turelli's D. simulans parameter set.
-    # ------------------------------------------------------------------
-    try:
-        infected_males = _parse_float_list(args.infected_males, "--infected-males")
-        infected_females = _parse_float_list(
-            args.infected_females, "--infected-females"
-        )
-        ci_kill_rates = (
-            [preset["ci_kill_rate"]]
-            if args.ci_kill_rate is None
-            else _parse_float_list(args.ci_kill_rate, "--ci-kill-rate")
-        )
-        ci_rescue_rates = (
-            [preset["ci_rescue_rate"]]
-            if args.ci_rescue_rate is None
-            else _parse_float_list(args.ci_rescue_rate, "--ci-rescue-rate")
-        )
-        relative_fecundities = (
-            [preset["relative_fecundity"]]
-            if args.relative_fecundity is None
-            else _parse_float_list(args.relative_fecundity, "--relative-fecundity")
-        )
-        maternal_transmissions = (
-            [preset["maternal_transmission_rate"]]
-            if args.maternal_transmission is None
-            else _parse_float_list(
-                args.maternal_transmission, "--maternal-transmission"
-            )
-        )
-        relative_survivals = (
-            [preset["relative_survival"]]
-            if args.relative_survival is None
-            else _parse_float_list(args.relative_survival, "--relative-survival")
-        )
-        mutation_rates = (
-            [float(preset.get("mutation_rate", DEFAULT_MUTATION_RATE))]
-            if args.mutation_rate is None
-            else _parse_float_list(args.mutation_rate, "--mutation-rate")
-        )
-        binding_affinities = (
-            [
-                float(
-                    preset.get("binding_affinity", DEFAULT_BINDING_AFFINITY)
-                )
-            ]
-            if args.binding_affinity is None
-            else _parse_float_list(args.binding_affinity, "--binding-affinity")
-        )
-        lock_key_bits_values = (
-            [int(preset.get("lock_key_bits", DEFAULT_LOCK_KEY_BITS))]
-            if args.lock_key_bits is None
-            else _parse_int_list(args.lock_key_bits, "--lock-key-bits")
-        )
-        if ta_origin == "none":
-            origin_effects = [0.0]
-        else:
-            effect_source = (
-                args.ta_origin_effect
-                if args.ta_origin_effect is not None
-                else preset.get("ta_origin_effects", [0.15, 0.30])
-            )
-            origin_effects = _parse_float_list(
-                effect_source, "--ta-origin-effect"
-            )
-    except argparse.ArgumentTypeError as exc:
-        parser.error(str(exc))
-        return 2
-
-    # ------------------------------------------------------------------
-    # Resolve scalar real-world/demography options from CLI or preset.
-    # ------------------------------------------------------------------
-    def resolve(name: str, default):
-        value = getattr(args, name)
-        if value is not None:
-            return value
-        return preset.get(name, default)
-
-    days = int(resolve("days", DEFAULT_DAYS))
-    width = int(resolve("width", DEFAULT_WIDTH))
-    height = int(resolve("height", DEFAULT_HEIGHT))
-    carrying_capacity = int(
-        resolve("carrying_capacity", DEFAULT_CARRYING_CAPACITY)
-    )
-    repeats = int(resolve("repeats", 1))
-    display_mode = str(resolve("display", "auto"))
-    biotin_provisioning = float(resolve("biotin_provisioning", 0.0))
-    metabolic_cost = float(resolve("metabolic_cost", 0.0))
-    ovarian_tropism = float(resolve("ovarian_tropism", 1.0))
-    somatic_tropism = float(resolve("somatic_tropism", 1.0))
-    toxin_state = str(resolve("toxin_state", "functional"))
-    antitoxin_state = str(resolve("antitoxin_state", "functional"))
-    ci_loss_rate = float(resolve("ci_loss_rate", 0.0))
-    lgt_rate = float(resolve("lgt_rate", 0.0))
-    horizontal_transmission_rate = float(
-        resolve("horizontal_transmission_rate", 0.0)
-    )
-    ci_age_decay_rate = float(resolve("ci_age_decay_rate", 0.0))
-    temperature = float(resolve("temperature", 25.0))
-    temperature_amplitude = float(resolve("temperature_amplitude", 0.0))
-    temperature_period = float(resolve("temperature_period", 365.0))
-    ci_temperature_sensitivity = float(
-        resolve("ci_temperature_sensitivity", 0.0)
-    )
-    fitness_cv = float(resolve("fitness_cv", 0.0))
-    seasonal_amplitude = float(resolve("seasonal_amplitude", 0.0))
-    seasonal_period = float(resolve("seasonal_period", 365.0))
-    host_antidote_rate = float(resolve("host_antidote_rate", 0.0))
-    host_antidote_cost = float(resolve("host_antidote_cost", 0.0))
-    founder_strain_count = int(resolve("founder_strain_count", 1))
-    toxin_pairs = int(resolve("toxin_pairs", DEFAULT_TOXIN_PAIRS))
-    max_clutches = int(resolve("max_clutches", DEFAULT_MAX_CLUTCHES))
-    cooldown_jitter = int(resolve("cooldown_jitter", DEFAULT_COOLDOWN_JITTER))
-    host_inheritance_noise = float(
-        resolve("host_inheritance_noise", DEFAULT_HOST_INHERITANCE_NOISE)
-    )
-    host_survival_coupling = float(
-        resolve("host_survival_coupling", DEFAULT_HOST_SURVIVAL_COUPLING)
-    )
-    post_fixation_days = int(
-        resolve("post_fixation_days", DEFAULT_POST_FIXATION_DAYS)
-    )
-    migration_rate = float(resolve("migration_rate", 1.0))
-    bottleneck_period = int(resolve("bottleneck_period", 0))
-    bottleneck_survival = float(resolve("bottleneck_survival", 1.0))
-    well_mixed = bool(args.well_mixed or preset.get("well_mixed", False))
-    infected_male_count = args.infected_male_count
-    infected_female_count = args.infected_female_count
-    nature = {
-        option.name: type(option.default)(resolve(option.name, option.default))
-        for option in NATURE_OPTIONS
-    }
-
-    # ------------------------------------------------------------------
-    # Validate all parameter bounds before running any simulation.
-    # ------------------------------------------------------------------
-    try:
-        _validate_range(infected_males, 0.0, 1.0, "Infected male fraction")
-        _validate_range(infected_females, 0.0, 1.0, "Infected female fraction")
-        _validate_range(ci_kill_rates, 0.0, 1.0, "CI kill rate")
-        _validate_range(ci_rescue_rates, 0.0, 1.0, "CI rescue rate")
-        _validate_range(
-            relative_fecundities,
-            0.0,
-            MAX_RELATIVE_FECUNDITY,
-            "Relative fecundity",
-        )
-        _validate_range(maternal_transmissions, 0.0, 1.0, "Maternal transmission")
-        _validate_range(
-            relative_survivals,
-            0.0,
-            MAX_RELATIVE_SURVIVAL,
-            "Relative survival",
-        )
-        _validate_range(mutation_rates, 0.0, 1.0, "Mutation rate")
-        _validate_range(
-            binding_affinities,
-            0.0,
-            MAX_BINDING_AFFINITY,
-            "Binding affinity",
-        )
-        for bits in lock_key_bits_values:
-            if bits < 1 or bits > MAX_LOCK_KEY_BITS:
-                raise ValueError(
-                    f"Lock-key bits must be between 1 and {MAX_LOCK_KEY_BITS}."
-                )
-        if toxin_pairs < 1 or toxin_pairs > MAX_TOXIN_PAIRS:
-            raise ValueError(
-                f"Toxin pairs must be between 1 and {MAX_TOXIN_PAIRS}."
-            )
-        if max_clutches < 0:
-            raise ValueError("Max clutches must not be negative.")
-        if cooldown_jitter < 0:
-            raise ValueError("Cooldown jitter must not be negative.")
-        _validate_range(
-            [host_inheritance_noise],
-            0.0,
-            1.0,
-            "Host inheritance noise",
-        )
-        _validate_range(
-            [host_survival_coupling],
-            0.0,
-            1.0,
-            "Host survival coupling",
-        )
-        if post_fixation_days < 0:
-            raise ValueError("Post-fixation days must not be negative.")
-        _validate_range([biotin_provisioning], 0.0, 5.0, "Biotin provisioning")
-        for option in NATURE_OPTIONS:
-            value = nature[option.name]
-            if option.choices is not None:
-                if value not in option.choices:
-                    raise ValueError(
-                        f"{option.name} must be one of {', '.join(option.choices)}."
-                    )
-            else:
-                _validate_range(
-                    [value], option.low, option.high, option.name.replace("_", " ")
-                )
-        if nature["cin_modules"] > toxin_pairs:
-            raise ValueError("cin_modules must not exceed toxin_pairs.")
-        if nature["isolation_days"] > 0 and (well_mixed or width < 2):
-            raise ValueError(
-                "isolation_days needs a spatial world at least 2 cells wide "
-                "(not --well-mixed)."
-            )
-        _validate_range([metabolic_cost], 0.0, 5.0, "Metabolic cost")
-        _validate_range([ovarian_tropism], 0.0, 1.0, "Ovarian tropism")
-        _validate_range([somatic_tropism], 0.0, 1.0, "Somatic tropism")
-        for value, label in (
-            (ci_loss_rate, "CI loss rate"),
-            (lgt_rate, "LGT rate"),
-            (horizontal_transmission_rate, "Horizontal transmission rate"),
-            (ci_age_decay_rate, "CI age decay rate"),
-            (host_antidote_rate, "Host antidote rate"),
-            (host_antidote_cost, "Host antidote cost"),
-            (migration_rate, "Migration rate"),
-            (bottleneck_survival, "Bottleneck survival"),
-        ):
-            _validate_range([value], 0.0, 1.0, label)
-        if toxin_state not in ("functional", "degraded", "absent"):
-            raise ValueError("Toxin state must be functional, degraded or absent.")
-        if antitoxin_state not in ("functional", "degraded", "absent"):
-            raise ValueError(
-                "Antitoxin state must be functional, degraded or absent."
-            )
-        if fitness_cv < 0.0:
-            raise ValueError("Fitness CV must not be negative.")
-        if seasonal_amplitude < 0.0:
-            raise ValueError("Seasonal amplitude must not be negative.")
-        if seasonal_period <= 0.0 or temperature_period <= 0.0:
-            raise ValueError("Seasonal/temperature periods must be positive.")
-        if ci_temperature_sensitivity < 0.0:
-            raise ValueError(
-                "CI temperature sensitivity must not be negative."
-            )
-        if founder_strain_count < 1:
-            raise ValueError("Founder strain count must be at least 1.")
-        if bottleneck_period < 0:
-            raise ValueError("Bottleneck period must not be negative.")
-        if infected_male_count is not None and infected_male_count < 0:
-            raise ValueError("Infected male count must not be negative.")
-        if infected_female_count is not None and infected_female_count < 0:
-            raise ValueError("Infected female count must not be negative.")
-        if not (0.0 < args.fixation_threshold <= 1.0):
-            raise ValueError("Fixation threshold must be in (0, 1].")
-        if args.fixation_window < 1:
-            raise ValueError("Fixation window must be at least 1 day.")
-        if repeats < 1:
-            raise ValueError("Repeat count must be at least 1.")
-        if days < 0:
-            raise ValueError("Days must not be negative.")
-        if width < 1 or height < 1:
-            raise ValueError("World width and height must be at least 1.")
-        if carrying_capacity < 1:
-            raise ValueError("Carrying capacity must be at least 1.")
-        if ta_origin not in ("none", "toxin-first", "antitoxin-first", "both"):
-            raise ValueError(
-                "ta_origin must be none, toxin-first, antitoxin-first or both."
-            )
-        _validate_range(
-            origin_effects, 0.0, 1.0, "Origin environmental benefit"
-        )
-        if display_mode not in ("auto", "always", "never"):
-            raise ValueError("display must be auto, always or never.")
-        if args.delay < 0:
-            raise ValueError("Delay must not be negative.")
-    except ValueError as exc:
-        parser.error(str(exc))
-        return 2
-
-    if args.seed is not None and ta_origin != "both":
-        random.seed(args.seed)
-
+    width = int(values["width"])
+    height = int(values["height"])
     shared_terrain = None
-    if args.terrain_file:
+    terrain_file = values["terrain_file"]
+    if terrain_file:
         try:
-            shared_terrain = load_terrain(args.terrain_file, width, height)
+            shared_terrain = load_terrain(str(terrain_file), width, height)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             parser.error(str(exc))
             return 2
@@ -5936,99 +6715,25 @@ def main(argv: list[str] | None = None) -> int:
     # Paired origin studies always use compact progress plus the summary table
     # so a dozen runs do not redraw over one another.
     is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    display_mode = str(values["display"])
     if is_study or display_mode == "never":
         display = None
     else:
         display = ConsoleDisplay(
             color=not args.no_color,
             live=is_tty,
-            carrying_capacity=carrying_capacity,
+            carrying_capacity=int(values["carrying_capacity"]),
             final_only=not is_tty,
         )
 
     live = display is not None and display.live
-    effective_delay = args.delay if live else 0.0
-
-    base_combinations = list(
-        itertools.product(
-            infected_males,
-            infected_females,
-            ci_kill_rates,
-            ci_rescue_rates,
-            relative_fecundities,
-            maternal_transmissions,
-            relative_survivals,
-            mutation_rates,
-            binding_affinities,
-            lock_key_bits_values,
-        )
-    )
-
-    # Build explicit run specifications.  Legacy/single runs preserve the old
-    # ordering and one continuous RNG stream.  A paired origin study derives a
-    # seed per matched pair, regenerates the terrain under that seed, and runs
-    # both hypotheses from the same seed, resource map and initial hosts.
-    run_specs: list[dict[str, object]] = []
-    if is_study:
-        study_seed = args.seed if args.seed is not None else 1
-        pair_id = 0
-        for combination in base_combinations:
-            for repeat_index in range(repeats):
-                for effect in origin_effects:
-                    pair_seed = study_seed + pair_id
-                    if shared_terrain is None:
-                        random.seed(pair_seed)
-                        trial_terrain = generate_terrain(width, height)
-                    else:
-                        trial_terrain = shared_terrain
-                    for hypothesis in ("toxin-first", "antitoxin-first"):
-                        run_specs.append(
-                            {
-                                "combination": combination,
-                                "hypothesis": hypothesis,
-                                "effect": effect,
-                                "seed": pair_seed,
-                                "pair_id": pair_id,
-                                "repeat": repeat_index,
-                                "terrain": trial_terrain,
-                            }
-                        )
-                    pair_id += 1
-    else:
-        if shared_terrain is None:
-            shared_terrain = generate_terrain(width, height)
-        for repeat_index in range(repeats):
-            for combination in base_combinations:
-                if ta_origin in ("toxin-first", "antitoxin-first"):
-                    for effect in origin_effects:
-                        run_specs.append(
-                            {
-                                "combination": combination,
-                                "hypothesis": ta_origin,
-                                "effect": effect,
-                                "seed": None,
-                                "pair_id": None,
-                                "repeat": repeat_index,
-                                "terrain": shared_terrain,
-                            }
-                        )
-                else:
-                    run_specs.append(
-                        {
-                            "combination": combination,
-                            "hypothesis": "none",
-                            "effect": 0.0,
-                            "seed": None,
-                            "pair_id": None,
-                            "repeat": repeat_index,
-                            "terrain": shared_terrain,
-                        }
-                    )
+    effective_delay = float(values["delay"]) if live else 0.0
+    run_specs = _build_run_specs(resolved, shared_terrain)
 
     if args.no_save:
         output_dir = None
     else:
-        output_dir = args.output_dir
+        output_dir = str(values["output_dir"])
         os.makedirs(output_dir, exist_ok=True)
 
     gc_was_enabled = gc.isenabled()
@@ -6037,302 +6742,44 @@ def main(argv: list[str] | None = None) -> int:
     origin_records: list[dict[str, object]] = []
     try:
         for index, spec in enumerate(run_specs, start=1):
-            if spec["seed"] is not None:
-                random.seed(int(spec["seed"]))
-            combination = spec["combination"]
-            hypothesis = str(spec["hypothesis"])
-            effect = float(spec["effect"])
-            terrain = spec["terrain"]
-            (
-                infected_male,
-                infected_female,
-                ci_kill_rate,
-                ci_rescue_rate,
-                relative_fecundity,
-                maternal_transmission,
-                relative_survival,
-                mutation_rate,
-                binding_affinity,
-                lock_key_bits,
-            ) = combination
-
-            # Map the unified origin benefit onto the hypothesis-specific
-            # direct-effect term.  The opposite term stays zero so a recruited
-            # partner does not add a second, unearned environmental advantage.
-            run_nature = dict(nature)
-            if hypothesis == "toxin-first":
-                run_nature["toxin_environment_effect"] = effect
-                run_nature["antitoxin_environment_benefit"] = 0.0
-            elif hypothesis == "antitoxin-first":
-                run_nature["toxin_environment_effect"] = 0.0
-                run_nature["antitoxin_environment_benefit"] = effect
-
-            # Experiment stores configuration plus time series/diagnostics.
-            experiment = Experiment(
-                infected_male,
-                infected_female,
-                ci_kill_rate,
-                ci_rescue_rate,
-                relative_fecundity,
-                maternal_transmission,
-                relative_survival,
+            if spec.seed is not None:
+                random.seed(int(spec.seed))
+            experiment, engine = _build_experiment(
+                preset_name, resolved, spec, index, len(run_specs)
             )
-            experiment.preset = args.preset
-            experiment.ta_origin_hypothesis = hypothesis
-            experiment.ta_origin_effect = effect
-            experiment.scenario_parameters = {
-                "mutationRate": mutation_rate,
-                "bindingAffinity": binding_affinity,
-                "lockKeyBits": lock_key_bits,
-                "toxinPairs": toxin_pairs,
-                "maxClutches": max_clutches,
-                "cooldownJitter": cooldown_jitter,
-                "hostInheritanceNoise": host_inheritance_noise,
-                "hostSurvivalCoupling": host_survival_coupling,
-                "postFixationDays": post_fixation_days,
-                "biotinProvisioning": biotin_provisioning,
-                "metabolicCost": metabolic_cost,
-                "ovarianTropism": ovarian_tropism,
-                "somaticTropism": somatic_tropism,
-                "toxinState": toxin_state,
-                "antitoxinState": antitoxin_state,
-                "ciLossRate": ci_loss_rate,
-                "lgtRate": lgt_rate,
-                "horizontalTransmissionRate": horizontal_transmission_rate,
-                "ciAgeDecayRate": ci_age_decay_rate,
-                "temperature": temperature,
-                "temperatureAmplitude": temperature_amplitude,
-                "temperaturePeriod": temperature_period,
-                "ciTemperatureSensitivity": ci_temperature_sensitivity,
-                "fitnessCv": fitness_cv,
-                "seasonalAmplitude": seasonal_amplitude,
-                "seasonalPeriod": seasonal_period,
-                "hostAntidoteRate": host_antidote_rate,
-                "hostAntidoteCost": host_antidote_cost,
-                "founderStrainCount": founder_strain_count,
-                "migrationRate": migration_rate,
-                "bottleneckPeriod": bottleneck_period,
-                "bottleneckSurvival": bottleneck_survival,
-                "wellMixed": well_mixed,
-                "infectedMaleCount": infected_male_count,
-                "infectedFemaleCount": infected_female_count,
-                "taOrigin": hypothesis,
-                "taOriginEffect": effect,
-                **{_camel(name): value for name, value in run_nature.items()},
-            }
-
-            # Analytical single-strain expectation from Turelli (1994) for
-            # this parameter set.  Fine's relative survival beta enters the
-            # effective relative fecundity as F*beta (Fine's recursion
-            # contains the product alpha*beta), so the equilibrium helper is
-            # evaluated with F_effective = F * beta.  These values provide an
-            # immediate sanity check in the JSON: starting prevalence should
-            # increase above predictedThreshold and approach
-            # predictedEquilibrium.
-            p_unstable, p_stable = turelli_equilibria(
-                relative_fecundity * relative_survival,
-                1.0 - maternal_transmission,
-                1.0 - ci_kill_rate,
-            )
-            experiment.predicted_threshold = p_unstable
-            experiment.predicted_equilibrium = p_stable
-
-            params = ExperimentParams(
-                ci_kill_rate=ci_kill_rate,
-                ci_rescue_rate=ci_rescue_rate,
-                relative_fecundity=relative_fecundity,
-                maternal_transmission_rate=maternal_transmission,
-                relative_survival=relative_survival,
-                mutation_rate=mutation_rate,
-                lock_key_bits=lock_key_bits,
-                toxin_pairs=toxin_pairs,
-                binding_affinity=binding_affinity,
-                max_clutches=max_clutches,
-                cooldown_jitter=cooldown_jitter,
-                host_inheritance_noise=host_inheritance_noise,
-                host_survival_coupling=host_survival_coupling,
-                post_fixation_days=post_fixation_days,
-                biotin_provisioning=biotin_provisioning,
-                metabolic_cost=metabolic_cost,
-                ovarian_tropism=ovarian_tropism,
-                somatic_tropism=somatic_tropism,
-                toxin_state=toxin_state,
-                antitoxin_state=antitoxin_state,
-                ci_loss_rate=ci_loss_rate,
-                lgt_rate=lgt_rate,
-                horizontal_transmission_rate=horizontal_transmission_rate,
-                ci_age_decay_rate=ci_age_decay_rate,
-                temperature=temperature,
-                temperature_amplitude=temperature_amplitude,
-                temperature_period=temperature_period,
-                ci_temperature_sensitivity=ci_temperature_sensitivity,
-                fitness_cv=fitness_cv,
-                seasonal_amplitude=seasonal_amplitude,
-                seasonal_period=seasonal_period,
-                host_antidote_rate=host_antidote_rate,
-                host_antidote_cost=host_antidote_cost,
-                founder_strain_count=founder_strain_count,
-                secondary_strain_config=PRESET_SECONDARY_STRAINS.get(
-                    args.preset
-                ),
-                migration_rate=migration_rate,
-                bottleneck_period=bottleneck_period,
-                bottleneck_survival=bottleneck_survival,
-                well_mixed=well_mixed,
-                infected_male_count=infected_male_count,
-                infected_female_count=infected_female_count,
-                ta_origin_hypothesis=hypothesis,
-                **run_nature,
-            )
-            engine = SimulationEngine(
-                terrain,
-                carrying_capacity,
-                experiment,
-                params,
-                mating_mode=args.mating_mode,
-                population_control=args.population_control,
-                fixation_threshold=args.fixation_threshold,
-                fixation_window=args.fixation_window,
-            )
-            engine.days = days
-            origin_label = (
-                f" | origin={hypothesis} z={effect:g}"
-                + (
-                    f" seed={spec['seed']}"
-                    if spec["seed"] is not None
-                    else ""
-                )
-                if ta_origin != "none"
-                else ""
-            )
-            engine.experiment_label = (
-                f"Experiment {index}/{len(run_specs)} | "
-                f"start M={infected_male:g} F={infected_female:g} | "
-                f"preset={args.preset} F={relative_fecundity:g} "
-                f"d={maternal_transmission:g} s_h={ci_kill_rate:g} "
-                f"beta={relative_survival:g} mut={mutation_rate:g} "
-                f"binding={binding_affinity:g} bits={lock_key_bits}"
-                f"{origin_label}"
-            )
-
             if display is None:
-                print(
-                    f"[{index}/{len(run_specs)}] Starting experiment: "
-                    f"preset={args.preset}, "
-                    f"infected males={infected_male:g}, females={infected_female:g}, "
-                    f"F={relative_fecundity:g}, d={maternal_transmission:g}, "
-                    f"ci_kill={ci_kill_rate:g}, rescue={ci_rescue_rate:g}, "
-                    f"beta={relative_survival:g}"
-                    + (
-                        f", origin={hypothesis}, effect={effect:g}, "
-                        f"seed={spec['seed']}"
-                        if ta_origin != "none"
-                        else ""
-                    ),
-                    flush=True,
-                )
+                _print_run_start(preset_name, spec, index, len(run_specs))
 
-            world = World(width, height, terrain)
+            world = World(width, height, spec.terrain)
             if args.no_migration_log:
                 experiment.migration_patterns = _DiscardArray()
             engine.run(world, display=display, delay=effective_delay)
 
-            final_infected = (
-                experiment.infection_ratio[-1]
-                if experiment.infection_ratio
-                else None
-            )
             if display is None:
-                threshold_text = (
-                    "n/a"
-                    if experiment.predicted_threshold is None
-                    else f"{experiment.predicted_threshold:.4f}"
-                )
-                equilibrium_text = (
-                    "n/a"
-                    if experiment.predicted_equilibrium is None
-                    else f"{experiment.predicted_equilibrium:.4f}"
-                )
-                print(
-                    f"[{index}/{len(run_specs)}] Finished ({experiment.stop_reason}) "
-                    f"on day {experiment.simulation_length}; "
-                    f"final infection ratio: "
-                    f"{'n/a' if final_infected is None else f'{final_infected:.4f}'}; "
-                    f"Turelli predicted threshold={threshold_text}, "
-                    f"equilibrium={equilibrium_text}",
-                    flush=True,
-                )
+                _print_run_finished(experiment, index, len(run_specs))
 
             if ta_origin != "none":
                 origin_records.append(
                     _origin_run_record(
                         experiment,
-                        hypothesis,
-                        effect,
-                        int(spec["seed"]) if spec["seed"] is not None else None,
-                        int(spec["pair_id"])
-                        if spec["pair_id"] is not None
-                        else None,
+                        spec.hypothesis,
+                        spec.effect,
+                        spec.seed,
+                        spec.pair_id,
                     )
                 )
 
-            if args.trend_csv:
-                trend_path = _trend_output_path(
-                    args.trend_csv, index, len(run_specs)
-                )
-                write_trend_csv(experiment, trend_path)
-                if display is None:
-                    print(f"Saved {trend_path}", flush=True)
-            if args.trend_svg:
-                trend_path = _trend_output_path(
-                    args.trend_svg, index, len(run_specs)
-                )
-                write_trend_svg(experiment, trend_path)
-                if display is None:
-                    print(f"Saved {trend_path}", flush=True)
-
-            if output_dir is not None:
-                timestamp = (
-                    datetime.now(timezone.utc)
-                    .isoformat(timespec="milliseconds")
-                    .replace("+00:00", "Z")
-                    .replace(":", "-")
-                )
-                base_name = f"experiment_{timestamp}_{index:04d}"
-                path = os.path.join(output_dir, base_name + ".json")
-                counter = 1
-                while os.path.exists(path):
-                    path = os.path.join(output_dir, f"{base_name}_{counter}.json")
-                    counter += 1
-                if isinstance(experiment.migration_patterns, _DiscardArray):
-                    experiment.migration_patterns = array("H")
-                write_experiment_json(experiment, path)
-                if display is None:
-                    print(f"Saved {path}", flush=True)
-                elif display.live:
-                    pass
+            _write_run_outputs(
+                values,
+                experiment,
+                index,
+                len(run_specs),
+                display,
+                output_dir,
+            )
 
         if ta_origin != "none" and origin_records:
-            summary = _summarize_origin_records(origin_records)
-            print("\n" + _format_origin_summary(summary), flush=True)
-            if output_dir is not None:
-                timestamp = (
-                    datetime.now(timezone.utc)
-                    .isoformat(timespec="milliseconds")
-                    .replace("+00:00", "Z")
-                    .replace(":", "-")
-                )
-                summary_path = os.path.join(
-                    output_dir, f"origin_summary_{timestamp}.json"
-                )
-                with open(summary_path, "w", encoding="utf-8") as handle:
-                    json.dump(
-                        {"summary": summary, "runs": origin_records},
-                        handle,
-                        indent=2,
-                        allow_nan=False,
-                    )
-                print(f"Saved {summary_path}", flush=True)
+            _write_origin_summary(origin_records, output_dir)
     except KeyboardInterrupt:
         exit_code = 130
         print("\nInterrupted.", file=sys.stderr)

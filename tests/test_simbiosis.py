@@ -1488,6 +1488,156 @@ def test_recombination_creates_chimeric_interface_and_new_lineage(monkeypatch):
     assert strain.modules[0].antitoxin == [0, 0, 0, 0]  # parent untouched
 
 
+def test_cif_types_metadata_and_same_type_recombination_gate(monkeypatch):
+    simbiosis._reset_strain_ids()
+    strain = simbiosis.Wolbachia(
+        _make_params(toxin_pairs=2, module_types=("I", "V"))
+    )
+    assert [m.cif_type for m in strain.modules] == ["I", "V"]
+    assert [m.mechanism for m in strain.modules] == [
+        "deubiquitinase", "diverse"
+    ]
+    assert strain.modules[0].describe()["type"] == "I"
+
+    experiment = _make_experiment()
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: 0.5)
+        child = strain.binary_fission(
+            params=_make_params(cif_recombination_rate=1.0),
+            experiment=experiment,
+        )
+    assert experiment.repertoire_events["recombination"] == 0
+    assert child.modules[0].antitoxin == strain.modules[0].antitoxin
+
+
+def test_ci_loss_is_per_locus_and_records_cifb_first_order(monkeypatch):
+    simbiosis._reset_strain_ids()
+    strain = _make_strain(
+        toxin=[1, 1, 1, 1],
+        additional_pairs=[([0, 0, 0, 0], [0, 0, 0, 0])],
+        ci_kill_rate=1.0,
+        strain_id=3,
+    )
+    experiment = _make_experiment()
+    rolls = iter([0.0, 1.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: next(rolls))
+        child = strain.binary_fission(
+            ci_loss_rate=1.0, experiment=experiment
+        )
+    assert child.modules[0].toxin_state == "degraded"
+    assert child.modules[1].toxin_state == "functional"
+    assert child.ci_kill_rate == 1.0
+    assert experiment.ci_loss_events == 1
+    assert experiment.cif_loss_order["cifB_first"] == 1
+
+
+def test_antitoxin_loss_blocked_when_another_toxin_depends_on_it():
+    strain = _make_strain(
+        toxin=[0, 0, 0, 0],
+        additional_pairs=[([0, 0, 0, 0], [1, 1, 1, 1])],
+        strain_id=1,
+    )
+    first, second = strain.modules
+    first.toxin_state = "degraded"
+    # first's antitoxin [0,0,0,0] rescues second's toxin [0,0,0,0] fully
+    # while second's own antitoxin [1,1,1,1] does not.
+    assert not strain.antitoxin_loss_allowed(first)
+    second.toxin_state = "degraded"
+    assert strain.antitoxin_loss_allowed(first)
+
+
+def test_pseudogene_excision_removes_degraded_module_only(monkeypatch):
+    simbiosis._reset_strain_ids()
+    strain = _make_strain(
+        toxin=[1, 1, 1, 1],
+        additional_pairs=[([0, 0, 0, 0], [0, 0, 0, 0])],
+        strain_id=1,
+    )
+    strain.modules[1].toxin_state = "degraded"
+    strain.modules[1].antitoxin_state = "degraded"
+    experiment = _make_experiment()
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        child = strain.binary_fission(
+            params=_make_params(pseudogene_excision_rate=1.0),
+            experiment=experiment,
+        )
+    assert len(child.modules) == 1
+    assert child.modules[0].toxin_state == "functional"
+    assert experiment.repertoire_events["excision"] == 1
+
+    single = _make_strain(toxin=[1, 1, 1, 1], strain_id=2)
+    single.modules[0].toxin_state = "degraded"
+    kept = single.binary_fission(
+        params=_make_params(pseudogene_excision_rate=1.0)
+    )
+    assert len(kept.modules) == 1
+
+
+def test_lgt_only_transfers_intact_pairs(monkeypatch):
+    simbiosis._reset_strain_ids()
+    donor = _make_strain(
+        toxin=[1, 1, 1, 1], toxin_state="degraded", ci_kill_rate=0.0, strain_id=1
+    )
+    recipient = _make_strain(
+        toxin=[0, 0, 0, 0], toxin_state="degraded", ci_kill_rate=0.0, strain_id=2
+    )
+    host = simbiosis.Insect()
+    host.sex = 0
+    host._infections = [donor, recipient]
+    world = simbiosis.World(1, 1, [["water"]])
+    world.map[0][0].insects.append(host)
+    experiment = _make_experiment()
+    engine = simbiosis.SimulationEngine(
+        [["water"]],
+        carrying_capacity=1,
+        experiment=experiment,
+        params=_make_params(lgt_rate=1.0),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        engine._apply_horizontal_and_lgt(world, 0)
+    assert experiment.lgt_events == 0
+    assert host._infections[1].strain_id == 2
+
+
+def test_functional_ci_frequency_excludes_pseudogenized_complex(monkeypatch):
+    simbiosis._reset_strain_ids()
+    experiment = _make_experiment()
+    founder = _make_strain(
+        toxin=[1, 1, 1, 1],
+        antitoxin=[1, 1, 1, 1],
+        ci_kill_rate=1.0,
+        strain_id=1,
+    )
+    founder.ta_phase = "complex"
+    experiment.register_strain(founder, origin="founder")
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        degraded = founder.binary_fission(
+            ci_loss_rate=1.0, experiment=experiment
+        )
+    experiment.final_population_size = 10
+    experiment.final_strain_counts = {1: 4, degraded.strain_id: 6}
+    assert experiment.final_ci_functional_frequency() == pytest.approx(0.4)
+    record = simbiosis._origin_run_record(
+        experiment, "toxin-first", 0.2, 1, 1
+    )
+    assert record["completeFinalFrequency"] == pytest.approx(1.0)
+    assert record["functionalCiFinalFrequency"] == pytest.approx(0.4)
+    other = dict(
+        record, hypothesis="antitoxin-first", pairId=1, fixed=False
+    )
+    summary = simbiosis._summarize_origin_records([record, other])
+    assert summary["hypotheses"]["toxin-first"][
+        "meanFunctionalCiFinalFrequency"
+    ] == pytest.approx(0.4)
+    assert summary["hypotheses"]["antitoxin-first"][
+        "meanFunctionalCiFinalFrequency"
+    ] == pytest.approx(0.4)
+
+
 def test_amplification_deletion_split_and_cin_modules_are_protected(monkeypatch):
     simbiosis._reset_strain_ids()
     strain = _make_strain(toxin=[0, 0, 0, 0], strain_id=1)
@@ -1619,6 +1769,119 @@ def test_toxin_efficiency_traits_scale_ci_and_mutate_at_different_speeds(monkeyp
     assert clone.toxin_enzymatic_activity == 0.5
 
 
+def test_module_activity_scales_ci_and_overexpression_compensates_hypomorph(
+    deterministic_binomial,
+):
+    wild = _make_strain(ci_kill_rate=0.56)
+    _, _, wild_children, _ = _run_reproduction(None, wild)
+    assert len(wild_children) == 22  # 50 eggs * 0.44 hatch
+
+    hypo = _make_strain(ci_kill_rate=0.56)
+    hypo.modules[0].activity = simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    _, _, hypo_children, _ = _run_reproduction(None, hypo)
+    assert len(hypo_children) == 38  # ~76.7% hatch, the V875L phenotype
+
+    boosted = _make_strain(ci_kill_rate=0.56)
+    boosted.modules[0].activity = simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    boosted.modules[0].copies = 4
+    _, _, boosted_children, _ = _run_reproduction(None, boosted)
+    assert len(boosted_children) < len(hypo_children)
+
+    null = _make_strain(ci_kill_rate=0.56, toxin_state="degraded")
+    null.modules[0].copies = 8
+    _, _, null_children, _ = _run_reproduction(None, null)
+    assert len(null_children) == 50  # truncation/null cannot be compensated
+
+    rescuer = _make_strain(ci_kill_rate=0.56)
+    rescuer.modules[0].activity = 0.0
+    father = _make_strain(ci_kill_rate=1.0)
+    _, _, rescued_children, _ = _run_reproduction(rescuer, father)
+    assert len(rescued_children) == 50  # antitoxin rescue is unaffected
+
+
+def test_hypomorph_mutation_records_event_and_preserves_rescue(monkeypatch):
+    simbiosis._reset_strain_ids()
+    strain = _make_strain(
+        toxin=[1, 1, 1, 1], ci_kill_rate=1.0, strain_id=5
+    )
+    experiment = _make_experiment()
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        child = strain.binary_fission(
+            params=_make_params(hypomorph_rate=1.0), experiment=experiment
+        )
+    assert child.modules[0].activity == pytest.approx(
+        simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    )
+    assert child.modules[0].toxin_state == "functional"
+    assert child.modules[0].antitoxin_state == "functional"
+    assert child.ci_kill_rate == 1.0
+    assert experiment.repertoire_events["hypomorph"] == 1
+    assert experiment.lineage_events[-1]["event"] == "hypomorph"
+
+    params = _make_params(
+        toxin_pairs=2,
+        module_types=("I", "IV"),
+        module_activities=(simbiosis.HYPOMORPH_ACTIVITY_FACTOR, 0.0),
+    )
+    strain = simbiosis.Wolbachia(params)
+    assert [m.activity for m in strain.modules] == pytest.approx(
+        [simbiosis.HYPOMORPH_ACTIVITY_FACTOR, 0.0]
+    )
+    assert strain.modules[0].describe()["activity"] == pytest.approx(
+        simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    )
+
+
+def test_intrinsic_ci_strength_tracks_hypomorph_and_dosage():
+    params = _make_params(ci_kill_rate=0.56)
+    wild = _make_strain(ci_kill_rate=0.56)
+    hypo = _make_strain(ci_kill_rate=0.56)
+    hypo.modules[0].activity = simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    boosted = _make_strain(ci_kill_rate=0.56)
+    boosted.modules[0].activity = simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    boosted.modules[0].copies = 4
+    assert wild.intrinsic_ci_strength(params) == pytest.approx(0.56)
+    assert hypo.intrinsic_ci_strength(params) == pytest.approx(
+        0.56 * simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    )
+    assert boosted.intrinsic_ci_strength(params) > hypo.intrinsic_ci_strength(
+        params
+    )
+
+
+def test_cli_wyak_hypomorph_preset_reports_activities_and_effective_ci(
+    tmp_path, capsys
+):
+    rc = simbiosis.main(
+        [
+            "--preset", "wyak-hypomorph",
+            "--width", "4", "--height", "4", "--carrying-capacity", "4",
+            "--days", "2", "--seed", "1", "--display", "never",
+            "--no-migration-log", "--output-dir", str(tmp_path),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    path = glob.glob(os.path.join(str(tmp_path), "experiment_*.json"))[0]
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    assert data["scenarioParameters"]["moduleActivities"] == pytest.approx(
+        [simbiosis.HYPOMORPH_ACTIVITY_FACTOR, 0.0]
+    )
+    assert data["strainMetadata"]["strain-1"]["modules"][0]["activity"] == pytest.approx(
+        simbiosis.HYPOMORPH_ACTIVITY_FACTOR
+    )
+    assert len(data["averageEffectiveCiKillRateOverTime"]) == len(
+        data["infectionRatio"]
+    )
+    assert data["repertoireOverTime"]["meanToxinActivity"][0] == pytest.approx(
+        simbiosis.HYPOMORPH_ACTIVITY_FACTOR / 2.0
+    )
+    assert "effectiveCiKillRate" in data["traitSummary"]
+    assert data["trendSummary"]["effectiveCiKillFinal"] is not None
+
+
 def test_rankin_context_dependent_toxin_and_antitoxin_effects():
     params = _make_params(
         toxin_environment_effect=0.5, antitoxin_environment_benefit=0.2
@@ -1685,9 +1948,12 @@ def test_cli_wpip_repertoire_preset_reports_repertoire_diagnostics(tmp_path, cap
     founder = data["strainMetadata"]["strain-1"]
     assert [m["family"] for m in founder["modules"]] == ["cid", "cid", "cid", "cin"]
     assert [m["copies"] for m in founder["modules"]] == [2, 2, 2, 1]
+    assert [m["type"] for m in founder["modules"]] == ["I", "I", "I", "IV"]
     assert set(data["repertoireEvents"]) == {
-        "recombination", "duplication", "deletion", "antitoxin_loss"
+        "recombination", "duplication", "deletion", "antitoxin_loss", "excision",
+        "hypomorph",
     }
+    assert all("activity" in m for m in founder["modules"])
     series = data["repertoireOverTime"]
     assert len(series["meanModulesPerStrain"]) == len(data["infectionRatio"])
     assert series["meanModulesPerStrain"][0] == pytest.approx(4.0)
@@ -1701,6 +1967,10 @@ def test_cli_rejects_invalid_repertoire_options():
     for bad in (
         ["--ci-model", "bogus"],
         ["--cin-modules", "2"],  # exceeds the default single toxin pair
+        ["--module-types", "VI"],
+        ["--module-types", "I,II", "--toxin-pairs", "1"],
+        ["--module-activities", "1.5"],
+        ["--module-activities", "0.5,0.5", "--toxin-pairs", "1"],
         ["--isolation-days", "5", "--well-mixed"],
         ["--wolbachia-density", "9"],
     ):
@@ -1873,7 +2143,29 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
     assert {
         "combo_id", "hypothesis", "seed", "benefit", "cost", "recruit_rate",
         "migration", "p0", "fixed", "recruited", "complete_final_frequency",
+        "ci_loss_rate", "antitoxin_loss_rate", "lgt_rate",
+        "recombination_rate", "ci_model", "functional_ci_final_frequency",
+        "toxin_enzymatic_activity", "hypomorph_rate",
     } <= set(ta_origin_sweep.CSV_FIELDS)
+
+    small = ta_origin_sweep.build_jobs(
+        seed_count=1,
+        days=10,
+        benefits=(0.2,),
+        costs=(0.0,),
+        recruits=(0.02,),
+        migrations=(1.0,),
+        prevalences=(0.1,),
+        ci_loss_rates=(0.0, 0.01),
+        ci_models=("ta", "2x1"),
+        toxin_enzymatic_activities=(1.0, 0.42),
+        hypomorph_rates=(0.0, 0.01),
+    )
+    assert len(small) == 32  # 2 rates x 2 models x 2 activities x 2 hypomorph rates x 2 origins
+    assert {job[10] for job in small} == {0.0, 0.01}
+    assert {job[14] for job in small} == {"ta", "2x1"}
+    assert {job[15] for job in small} == {1.0, 0.42}
+    assert {job[16] for job in small} == {0.0, 0.01}
 
 
 def test_ta_origin_sweep_run_job_returns_csv_record():
@@ -1935,7 +2227,7 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
         print("Toxin-first vs antitoxin-first origin summary")
         print(
             "Toxin-first          1      0      0     0          0"
-            "       n/a             0.500          0.000"
+            "       n/a             0.500          0.000          0.500"
         )
         return 0
 
@@ -1943,10 +2235,15 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
+    assert row["functional_ci_final_frequency"] == 0.5
     args = captured["args"]
     assert args[args.index("--repeats") + 1] == str(
         ta_origin_sweep.REPEATS_PER_JOB
     )
+    assert args[args.index("--ci-loss-rate") + 1] == "0.0"
+    assert args[args.index("--ci-model") + 1] == "ta"
+    assert args[args.index("--toxin-enzymatic-activity") + 1] == "1.0"
+    assert args[args.index("--hypomorph-rate") + 1] == "0.0"
 
 
 def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
