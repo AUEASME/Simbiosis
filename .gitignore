@@ -1,6 +1,5 @@
 node_modules/
 experiment_*.json
 origin_summary_*.json
-ta_origin_sweep_*.csv
 __pycache__/
 .pytest_cache/
