@@ -2210,6 +2210,9 @@ def test_ta_origin_sweep_resolves_auto_full_factorial_limit():
 
 
 def test_ta_origin_sweep_run_job_returns_csv_record():
+    import simbiosis_optimized
+
+    assert ta_origin_sweep.simbiosis is simbiosis_optimized
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
@@ -2225,7 +2228,7 @@ def test_ta_origin_sweep_run_job_records_traceback(monkeypatch):
     def exploding_main(args):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(simbiosis, "main", exploding_main)
+    monkeypatch.setattr(ta_origin_sweep.simbiosis, "main", exploding_main)
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["rc"] == 1
@@ -2262,7 +2265,7 @@ def test_ta_origin_sweep_recycles_workers_and_logs_traceback(
         "ProcessPoolExecutor",
         InlineExecutor,
     )
-    monkeypatch.setattr(simbiosis, "main", exploding_main)
+    monkeypatch.setattr(ta_origin_sweep.simbiosis, "main", exploding_main)
     output = tmp_path / "sweep.csv"
     summary = tmp_path / "sweep.md"
     rc = ta_origin_sweep.main(
@@ -2355,7 +2358,7 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
         )
         return 0
 
-    monkeypatch.setattr(simbiosis, "main", fake_main)
+    monkeypatch.setattr(ta_origin_sweep.simbiosis, "main", fake_main)
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
@@ -2567,6 +2570,80 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
     assert "| Mutation |" in text
     assert "## Per-combination results" in text
     assert "1/2" in text
+
+
+def test_optimized_simulator_matches_reference_seeded_output(tmp_path):
+    import simbiosis_optimized
+
+    base_args = [
+        "--preset", "wpip-repertoire",
+        "--days", "10",
+        "--width", "6",
+        "--height", "6",
+        "--carrying-capacity", "6",
+        "--seed", "7",
+        "--display", "never",
+        "--no-migration-log",
+        "--mutation-rate", "0.01",
+        "--ci-loss-rate", "0.01",
+        "--hypomorph-rate", "0.01",
+        "--cif-recombination-rate", "0.01",
+        "--module-duplication-rate", "0.01",
+        "--antitoxin-loss-rate", "0.01",
+    ]
+    outputs = {}
+    for label, module in (
+        ("reference", simbiosis),
+        ("optimized", simbiosis_optimized),
+    ):
+        output_dir = tmp_path / label
+        output_dir.mkdir()
+        rc = module.main(base_args + ["--output-dir", str(output_dir)])
+        assert rc == 0
+        files = sorted(output_dir.glob("experiment_*.json"))
+        assert len(files) == 1
+        data = json.loads(files[0].read_text(encoding="utf-8"))
+        data.pop("startTime", None)
+        data.pop("start_time", None)
+        outputs[label] = data
+    assert outputs["optimized"] == outputs["reference"]
+
+
+def test_optimized_lean_no_save_summary_matches_reference():
+    import contextlib
+    import io
+
+    import simbiosis_optimized
+
+    args = [
+        "--preset", "ta-origin",
+        "--ta-origin", "toxin-first",
+        "--ta-origin-effect", "0.3",
+        "--days", "40",
+        "--repeats", "1",
+        "--width", "8",
+        "--height", "8",
+        "--carrying-capacity", "8",
+        "--seed", "5",
+        "--display", "never",
+        "--no-save",
+        "--no-migration-log",
+        "--mutation-rate", "0.01",
+        "--ci-loss-rate", "0.01",
+        "--hypomorph-rate", "0.01",
+    ]
+    output = {}
+    for label, module in (
+        ("reference", simbiosis),
+        ("optimized", simbiosis_optimized),
+    ):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            rc = module.main(args)
+        assert rc == 0
+        output[label] = stream.getvalue()
+    assert "Toxin-first vs antitoxin-first origin summary" in output["optimized"]
+    assert output["optimized"] == output["reference"]
 
 
 def test_cli_origin_study_runs_paired_hypotheses_and_prints_summary(tmp_path, capsys):

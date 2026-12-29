@@ -8,10 +8,13 @@ This work builds off “Modeling emergence of Wolbachia toxin-antidote protein f
 
 | Path | Role |
 | --- | --- |
-| [`simbiosis.py`](./simbiosis.py) | Standard-library-only Python 3 agent-based simulation, analytical helpers and CLI. |
-| [`ta_origin_sweep.py`](./ta_origin_sweep.py) | Standard-library parallel driver that runs paired toxin-first/antitoxin-first parameter sweeps through the `simbiosis.py` CLI. |
+| [`simbiosis.py`](./simbiosis.py) | Standard-library-only Python 3 reference agent-based simulation, analytical helpers and CLI. |
+| [`simbiosis_optimized.py`](./simbiosis_optimized.py) | CPU-optimized drop-in variant preserving the public CLI, model behaviour and seeded RNG stream; validated against the reference implementation. |
+| [`ta_origin_sweep.py`](./ta_origin_sweep.py) | Standard-library parallel driver that runs paired toxin-first/antitoxin-first parameter sweeps through the optimized `simbiosis_optimized.py` CLI. |
 | [`tests/test_simbiosis.py`](./tests/test_simbiosis.py) | `pytest` suite covering the analytical helpers, agent-based rules, origin study, sweep driver and CLI output. |
 | [`background/`](./background) | Reference papers, paper notes and project notes used for the model's biological assumptions. |
+
+[`simbiosis_optimized.py`](./simbiosis_optimized.py) is a separate CPU-optimized copy kept alongside the reference file while it is being validated. Run it directly in place of `simbiosis.py`; the sweep driver now targets it by default. Its optimizations preserve seeded outputs exactly: precomputed neighbour cells, inlined traversal checks and faster cell moves, skipping zero-rate fission/repertoire calls, copy-on-write module sharing for simulation births, cached strain registration, streamlined offspring creation and an equivalent Fisher-Yates shuffle. In `--no-save` mode with no trend outputs it also enables lean diagnostics: per-day strain-history, relatedness, repertoire and trait series are skipped while infection prevalence and final origin-summary counts are retained. On local short benchmarks, a 100-day 18×18 `ta-origin` no-save run was about 1.6× faster, and an 80-day high-mutation `wpip-repertoire` run was about 2.3× faster with peak RSS reduced from roughly 127 MB to 39 MB.
 
 Inside [`simbiosis.py`](./simbiosis.py), every scalar CLI and preset option is declared once in `SCALAR_OPTIONS` (the repertoire/density/expression entries in `NATURE_OPTIONS` plus the remaining traits and runtime options). Argument parsing, preset resolution, range validation, `scenarioParameters` serialization and `ExperimentParams` construction all derive from that table. Long running rules are split into focused helpers: `Insect.reproduce` delegates brood size, transmission grouping, hatch probability and offspring creation; `Wolbachia.binary_fission` delegates mutation, CI loss, hypomorph activity, repertoire changes and lineage recording; and `SimulationEngine.run` delegates founding, daily statistics, population regulation, display and finalization. `main` is a short pipeline over `ResolvedParameters`, `RunSpec`, `_build_experiment` and the output writers.
 
@@ -495,7 +498,7 @@ Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; 
 
 ### Broad parameter sweep
 
-[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (3 by default) to `simbiosis.py`, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
+[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis_optimized.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (3 by default) to the simulator, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
 
 The mutation-off, all-optional-neutral baseline sweep reported below uses 216 parameter combinations: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds, three repeats per job and a 1600-day maximum (864 sweep jobs, 2592 simulations total). It is reproducible by also passing all optional values at neutral (see the example below).
 
@@ -558,7 +561,7 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 | `--summary` | `<output stem>_summary.md` | Separate Markdown summary output path. |
 | `--limit` | 0 (disabled) | Internal debug limit on the number of jobs. |
 
-Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and `simbiosis.py` reproduces the same data.
+Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and the optimized simulator reproduces the same data.
 
 ```powershell
 # Default auto grid: one-at-a-time optional profiles (9720 combinations / 38880 jobs / 116640 simulations)

@@ -1,6 +1,6 @@
 """Parallel paired sweep for the Simbiosis toxin-first/antitoxin-first study.
 
-The driver runs ``simbiosis.py`` once per hypothesis and parameter combination,
+The driver runs ``simbiosis_optimized.py`` once per hypothesis and parameter combination,
 repeating every combination over multiple paired seeds (paired trials) with the
 same seed for both origins in each trial, and passing ``REPEATS_PER_JOB``
 repeats to each simbiosis job.  Its CSV output has one row per sweep job,
@@ -32,7 +32,7 @@ DEFAULT_SWEEP_DESIGN = "auto"
 AUTO_FULL_FACTORIAL_LIMIT = 20000
 sys.path.insert(0, str(ROOT))
 
-import simbiosis  # noqa: E402
+import simbiosis_optimized as simbiosis  # noqa: E402
 
 # Default core sweep: 4 benefits x 3 costs x 3 mutation rates x
 # 3 recruitment rates x 3 migration rates x 2 initial prevalences
@@ -415,9 +415,7 @@ def build_jobs(
 
 
 def run_job(job: tuple) -> dict:
-    """Run one simulation through the public CLI and parse its summary."""
-    import simbiosis  # imported in each worker process
-
+    """Run one simulation through the optimized public CLI and parse its summary."""
     (
         combo_id,
         hypothesis,
