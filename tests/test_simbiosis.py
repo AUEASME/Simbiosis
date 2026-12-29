@@ -2126,26 +2126,49 @@ def test_origin_summary_picks_more_frequent_fixer_and_reports_ties():
 
 def test_ta_origin_sweep_jobs_are_paired_and_complete():
     jobs = ta_origin_sweep.build_jobs(seed_count=2, days=1600)
-    assert len(jobs) == 864  # 216 combinations x 2 seeds x 2 origins
-    assert len({job[0] for job in jobs}) == 216
+    # The auto design uses one-at-a-time optional profiles for the broad grid.
+    assert len(jobs) == 38880  # 9720 combinations x 2 seeds x 2 origins
+    assert len({job[0] for job in jobs}) == 9720
+    assert {job[10] for job in jobs} == set(ta_origin_sweep.CI_LOSS_RATES)
+    assert {job[11] for job in jobs} == set(
+        ta_origin_sweep.ANTITOXIN_LOSS_RATES
+    )
+    assert {job[12] for job in jobs} == set(ta_origin_sweep.LGT_RATES)
+    assert {job[13] for job in jobs} == set(
+        ta_origin_sweep.RECOMBINATION_RATES
+    )
+    assert {job[14] for job in jobs} == set(ta_origin_sweep.CI_MODELS)
+    assert {job[15] for job in jobs} == set(
+        ta_origin_sweep.TOXIN_ENZYMATIC_ACTIVITIES
+    )
+    assert {job[16] for job in jobs} == set(ta_origin_sweep.HYPOMORPH_RATES)
+    assert {job[17] for job in jobs} == set(
+        ta_origin_sweep.MUTATION_RATES
+    )
+    assert {job[18] for job in jobs} == {"one-at-a-time"}
+    assert "" in {job[19] for job in jobs}
+    assert set(ta_origin_sweep._OPTIONAL_PARAMETER_KEYS) <= {
+        job[19] for job in jobs
+    }
     pairs: dict[tuple[int, int], list[tuple]] = {}
     for job in jobs:
         pairs.setdefault((job[0], job[8]), []).append(job)
-    assert len(pairs) == 432
+    assert len(pairs) == 19440
     for pair in pairs.values():
         assert len(pair) == 2
         assert {pair[0][1], pair[1][1]} == {
             "toxin-first", "antitoxin-first"
         }
         # Same combo/seed/parameters/days; only the origin differs.
-        for index in (0, 2, 3, 4, 5, 6, 7, 8, 9):
+        for index in range(2, len(pair[0])):
             assert pair[0][index] == pair[1][index]
     assert {
         "combo_id", "hypothesis", "seed", "benefit", "cost", "recruit_rate",
         "migration", "p0", "fixed", "recruited", "complete_final_frequency",
         "ci_loss_rate", "antitoxin_loss_rate", "lgt_rate",
         "recombination_rate", "ci_model", "functional_ci_final_frequency",
-        "toxin_enzymatic_activity", "hypomorph_rate",
+        "toxin_enzymatic_activity", "hypomorph_rate", "mutation_rate",
+        "sweep_design", "sweep_axis", "error", "traceback",
     } <= set(ta_origin_sweep.CSV_FIELDS)
 
     small = ta_origin_sweep.build_jobs(
@@ -2157,26 +2180,127 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
         migrations=(1.0,),
         prevalences=(0.1,),
         ci_loss_rates=(0.0, 0.01),
+        antitoxin_loss_rates=(0.0,),
+        lgt_rates=(0.0,),
+        recombination_rates=(0.0,),
         ci_models=("ta", "2x1"),
         toxin_enzymatic_activities=(1.0, 0.42),
         hypomorph_rates=(0.0, 0.01),
+        mutation_rates=(0.0, 0.02),
     )
-    assert len(small) == 32  # 2 rates x 2 models x 2 activities x 2 hypomorph rates x 2 origins
+    assert len(small) == 64  # 2 rates x 2 models x 2 activities x 2 hypomorph rates x 2 mutation rates x 2 origins
     assert {job[10] for job in small} == {0.0, 0.01}
     assert {job[14] for job in small} == {"ta", "2x1"}
     assert {job[15] for job in small} == {1.0, 0.42}
     assert {job[16] for job in small} == {0.0, 0.01}
+    assert {job[17] for job in small} == {0.0, 0.02}
+    assert {job[18] for job in small} == {"full"}
+    assert {job[19] for job in small} == {""}
+
+
+def test_ta_origin_sweep_resolves_auto_full_factorial_limit():
+    resolve = ta_origin_sweep._resolve_sweep_design
+    limit = ta_origin_sweep.AUTO_FULL_FACTORIAL_LIMIT
+    assert resolve("auto", limit) == "full"
+    assert resolve("auto", limit + 1) == "one-at-a-time"
+    assert resolve("full", limit + 1) == "full"
+    assert resolve("one-at-a-time", 1) == "one-at-a-time"
+    with pytest.raises(ValueError):
+        resolve("unknown", 1)
 
 
 def test_ta_origin_sweep_run_job_returns_csv_record():
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
+    assert row["traceback"] == ""
     assert row["hypothesis"] == "toxin-first"
     assert row["combo_id"] == 0
     assert row["sim_day"] == 2
     assert row["fixed"] in (0, 1)
     assert set(row) >= set(ta_origin_sweep.CSV_FIELDS) - {"rc"}
+
+
+def test_ta_origin_sweep_run_job_records_traceback(monkeypatch):
+    def exploding_main(args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(simbiosis, "main", exploding_main)
+    job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
+    row = ta_origin_sweep.run_job(job)
+    assert row["rc"] == 1
+    assert row["error"] == "RuntimeError('boom')"
+    assert "Traceback (most recent call last):" in row["traceback"]
+    assert "RuntimeError: boom" in row["traceback"]
+
+
+def test_ta_origin_sweep_recycles_workers_and_logs_traceback(
+    monkeypatch, tmp_path, capsys
+):
+    seen_kwargs: dict[str, object] = {}
+
+    class InlineExecutor:
+        def __init__(self, **kwargs):
+            seen_kwargs.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def submit(self, function, job):
+            future = ta_origin_sweep.concurrent.futures.Future()
+            future.set_result(function(job))
+            return future
+
+    def exploding_main(args):
+        raise RuntimeError("worker boom")
+
+    monkeypatch.setattr(
+        ta_origin_sweep.concurrent.futures,
+        "ProcessPoolExecutor",
+        InlineExecutor,
+    )
+    monkeypatch.setattr(simbiosis, "main", exploding_main)
+    output = tmp_path / "sweep.csv"
+    summary = tmp_path / "sweep.md"
+    rc = ta_origin_sweep.main(
+        [
+            "--workers", "2",
+            "--max-tasks-per-child", "1",
+            "--limit", "1",
+            "--days", "1",
+            "--benefits", "0.2",
+            "--costs", "0",
+            "--mutation-rates", "0",
+            "--recruits", "0.02",
+            "--migrations", "1",
+            "--prevalences", "0.25",
+            "--seeds", "1",
+            "--output", str(output),
+            "--summary", str(summary),
+        ]
+    )
+    stderr = capsys.readouterr().err
+    assert rc == 1
+    assert seen_kwargs == {"max_workers": 2, "max_tasks_per_child": 1}
+    assert "ERROR: combo 0" in stderr
+    assert "RuntimeError: worker boom" in stderr
+    csv_text = output.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last):" in csv_text
+    assert "RuntimeError: worker boom" in csv_text
+    assert summary.exists()
+    parser = ta_origin_sweep.build_argument_parser()
+    assert (
+        parser.parse_args([]).max_tasks_per_child
+        == ta_origin_sweep.DEFAULT_MAX_TASKS_PER_CHILD
+        == 1
+    )
+    assert (
+        parser.parse_args(["--max-tasks-per-child", "5"]).max_tasks_per_child
+        == 5
+    )
 
 
 def test_origin_summary_reports_wilson_ci_and_mcnemar_p_value():
@@ -2244,6 +2368,86 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
     assert args[args.index("--ci-model") + 1] == "ta"
     assert args[args.index("--toxin-enzymatic-activity") + 1] == "1.0"
     assert args[args.index("--hypomorph-rate") + 1] == "0.0"
+    assert args[args.index("--mutation-rate") + 1] == "0.0"
+
+    captured.clear()
+    mutation_job = ta_origin_sweep.build_jobs(
+        seed_count=1,
+        days=2,
+        benefits=(0.2,),
+        costs=(0.0,),
+        recruits=(0.02,),
+        migrations=(1.0,),
+        prevalences=(0.25,),
+        mutation_rates=(0.0125,),
+    )[0]
+    ta_origin_sweep.run_job(mutation_job)
+    mutation_args = captured["args"]
+    assert mutation_args[mutation_args.index("--mutation-rate") + 1] == "0.0125"
+
+
+def test_ta_origin_sweep_one_at_a_time_summary_uses_matched_baseline():
+    def sweep_row(combo_id, axis, ci_loss, lgt, hypothesis):
+        return {
+            "combo_id": combo_id,
+            "hypothesis": hypothesis,
+            "seed": 1000 + combo_id,
+            "seed_index": 0,
+            "benefit": 0.2,
+            "cost": 0.0,
+            "recruit_rate": 0.02,
+            "migration": 1.0,
+            "p0": 0.25,
+            "rc": 0,
+            "stop_reason": "near_fixation",
+            "sim_day": 100,
+            "final_prevalence": 0.99,
+            "fixed": 1,
+            "exact_fixation": 0,
+            "near_fixation": 1,
+            "recruited": 1,
+            "mean_fixation_day": 80.0,
+            "mean_final_prevalence": 0.99,
+            "complete_final_frequency": 0.8,
+            "ci_loss_rate": ci_loss,
+            "antitoxin_loss_rate": 0.0,
+            "lgt_rate": lgt,
+            "recombination_rate": 0.0,
+            "ci_model": "ta",
+            "toxin_enzymatic_activity": 1.0,
+            "hypomorph_rate": 0.0,
+            "mutation_rate": 0.0,
+            "sweep_design": "one-at-a-time",
+            "sweep_axis": axis,
+            "seconds": 0.1,
+            "error": "",
+            "traceback": "",
+        }
+
+    rows = [
+        sweep_row(0, "", 0.0, 0.0, "toxin-first"),
+        sweep_row(0, "", 0.0, 0.0, "antitoxin-first"),
+        sweep_row(1, "ci_loss_rate", 0.01, 0.0, "toxin-first"),
+        sweep_row(1, "ci_loss_rate", 0.01, 0.0, "antitoxin-first"),
+        sweep_row(2, "lgt_rate", 0.0, 0.01, "toxin-first"),
+        sweep_row(2, "lgt_rate", 0.0, 0.01, "antitoxin-first"),
+    ]
+    summary = ta_origin_sweep.summarize_sweep_rows(rows)
+    assert summary["sweepDesign"] == "one-at-a-time"
+    ci_entries = {
+        entry["value"]: entry["summary"]
+        for entry in summary["byParameter"]["ci_loss_rate"]
+    }
+    assert ci_entries[0.0]["hypotheses"]["toxin-first"]["runs"] == 1
+    assert ci_entries[0.01]["hypotheses"]["toxin-first"]["runs"] == 1
+    lgt_entries = {
+        entry["value"]: entry["summary"]
+        for entry in summary["byParameter"]["lgt_rate"]
+    }
+    assert lgt_entries[0.0]["hypotheses"]["toxin-first"]["runs"] == 1
+    assert lgt_entries[0.01]["hypotheses"]["toxin-first"]["runs"] == 1
+    benefit_entries = summary["byParameter"]["benefit"]
+    assert benefit_entries[0]["summary"]["hypotheses"]["toxin-first"]["runs"] == 3
 
 
 def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
@@ -2255,6 +2459,14 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
         recruits=(0.02,),
         migrations=(1.0,),
         prevalences=(0.25,),
+        mutation_rates=(0.0,),
+        ci_loss_rates=(0.0,),
+        antitoxin_loss_rates=(0.0,),
+        lgt_rates=(0.0,),
+        recombination_rates=(0.0,),
+        ci_models=("ta",),
+        toxin_enzymatic_activities=(1.0,),
+        hypomorph_rates=(0.0,),
     )
     assert len(jobs) == 6  # one combination x 3 paired trials x 2 origins
     assert len({job[0] for job in jobs}) == 1
@@ -2303,6 +2515,7 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
             "mean_fixation_day": 80.0 if fixed else None,
             "mean_final_prevalence": 0.99 if fixed else 0.4,
             "complete_final_frequency": 0.8 if fixed else 0.2,
+            "mutation_rate": 0.0,
             "seconds": 0.1,
             "error": error,
         }
@@ -2339,7 +2552,9 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
         entry["value"] for entry in summary["byParameter"]["benefit"]
     ]
     assert benefit_values == [0.1, 0.2]
+    assert summary["byParameter"]["mutation_rate"][0]["value"] == 0.0
     assert summary["combinationSummaries"][0]["comboId"] == 0
+    assert summary["combinationSummaries"][0]["mutation_rate"] == 0.0
 
     path = ta_origin_sweep.write_sweep_summary(
         summary, tmp_path / "summary.md"
@@ -2348,6 +2563,8 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
     assert "## Overall results" in text
     assert "Fixation rate (95% Wilson CI)" in text
     assert "## By benefit" in text
+    assert "## By mutation rate" in text
+    assert "| Mutation |" in text
     assert "## Per-combination results" in text
     assert "1/2" in text
 

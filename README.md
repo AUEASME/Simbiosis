@@ -495,9 +495,21 @@ Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; 
 
 ### Broad parameter sweep
 
-[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (3 by default) to `simbiosis.py`, and the CLI log reports both job and simulation counts.
+[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (3 by default) to `simbiosis.py`, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
 
-The default broad sweep uses 216 parameter combinations: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds, three repeats per job and a 1600-day maximum (864 sweep jobs, 2592 simulations total). A paired seed means both hypotheses receive the identical seed, terrain, resource map, initial population and non-origin parameters.
+The mutation-off, all-optional-neutral baseline sweep reported below uses 216 parameter combinations: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds, three repeats per job and a 1600-day maximum (864 sweep jobs, 2592 simulations total). It is reproducible by also passing all optional values at neutral (see the example below).
+
+The current default core grid has 648 combinations after adding mutation rate `{0, 0.001, 0.01}`. The optional axes are now also multi-valued:
+
+- CI toxin loss `{0, 0.0001, 0.0005, 0.001}` per birth;
+- conditional antitoxin loss `{0, 0.0005, 0.001}` per birth;
+- lateral gene transfer `{0, 0.0005, 0.001}` per day;
+- same-Type recombination `{0, 0.001, 0.002}` per birth;
+- CI models `ta` and `2x1`;
+- strain-level toxin enzymatic activity `{1.0, 0.4167, 0.0}` for wild type, the V875L-like hypomorph and a catalytically inactive toxin; and
+- hypomorph mutation rate `{0, 0.0005, 0.001}` per locus per birth.
+
+These ranges span neutral, preset/literature-calibrated values (for example Martinez et al.'s `1e-4`–`5e-4` CI-loss and `1e-3` turnover anchors, and Beckmann et al.'s ~2.4-fold V875L DUB-efficiency reduction) and stronger stress levels. A full joint factorial over all core and optional axes is 648 × 1,944 = 1,259,712 combinations (5,038,848 default jobs), so the default `--sweep-design auto` switches to a one-at-a-time optional-axis design when a full factorial exceeds 20,000 combinations: one neutral optional profile plus 14 single-axis deviations, giving 9,720 combinations, 38,880 jobs and 116,640 simulations. Use `--sweep-design full` explicitly for every joint optional interaction. A paired seed means both hypotheses receive the identical seed, terrain, resource map, initial population and non-origin parameters.
 
 | Origin | Fixed / 432 | Fixation rate (95% Wilson CI) | Eradicated | Mean final prevalence |
 | --- | ---: | ---: | ---: | ---: |
@@ -525,20 +537,23 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--workers` | min(16, CPU count) | Number of worker processes. |
+| `--max-tasks-per-child` | 1 | Number of jobs a worker runs before being recycled; increase to reduce process-start overhead. |
+| `--sweep-design` | `auto` | `auto` uses full factorial up to 20,000 combinations, otherwise one-at-a-time optional-axis profiles; `full` forces all joint combinations; `one-at-a-time` forces the reduced design. |
 | `--seeds` (alias `--repeats`) | 2 | Number of paired trials (distinct seeds) run for every parameter combination. |
 | `--days` | 1600 | Maximum days per simulation. |
 | `--benefits` | `0.05,0.15,0.30,0.45` | Comma-separated benefit values. |
 | `--costs` | `0,0.05,0.10` | Comma-separated cost values. |
+| `--mutation-rates` | `0,0.001,0.01` | Comma-separated per-trait per-birth `--mutation-rate` values. |
 | `--recruits` | `0.005,0.02,0.05` | Comma-separated recruitment rates. |
 | `--migrations` | `0.15,0.5,1.0` | Comma-separated migration rates. |
 | `--prevalences` | `0.05,0.25` | Comma-separated initial prevalence values. |
-| `--ci-loss-rates` | `0.0` | Optional comma-separated `--ci-loss-rate` values (Martinez et al. 2020 cifB pseudogenization). |
-| `--antitoxin-loss-rates` | `0.0` | Optional comma-separated conditional `--antitoxin-loss-rate` values. |
-| `--lgt-rates` | `0.0` | Optional comma-separated intact-tandem `--lgt-rate` values. |
-| `--recombination-rates` | `0.0` | Optional comma-separated same-Type `--cif-recombination-rate` values. |
-| `--ci-models` | `ta` | Optional comma-separated `--ci-model` values (`ta`, `2x1`). |
-| `--toxin-enzymatic-activities` | `1.0` | Optional comma-separated `--toxin-enzymatic-activity` values (e.g. `1.0,0.4167` for a V875L-like DUB hypomorph; Beckmann et al. 2021). |
-| `--hypomorph-rates` | `0.0` | Optional comma-separated `--hypomorph-rate` values for single-mutation catalytic weakening. |
+| `--ci-loss-rates` | `0,0.0001,0.0005,0.001` | Comma-separated `--ci-loss-rate` values spanning neutral, the preset `1e-4`–`5e-4` anchors and a stronger stress level (Martinez et al. 2020 cifB pseudogenization). |
+| `--antitoxin-loss-rates` | `0,0.0005,0.001` | Comma-separated conditional `--antitoxin-loss-rate` values after toxin inactivation or with redundant rescue. |
+| `--lgt-rates` | `0,0.0005,0.001` | Comma-separated intact-tandem `--lgt-rate` values per day. |
+| `--recombination-rates` | `0,0.001,0.002` | Comma-separated same-Type `--cif-recombination-rate` values. |
+| `--ci-models` | `ta,2x1` | Comma-separated `--ci-model` values. |
+| `--toxin-enzymatic-activities` | `1.0,0.4167,0.0` | `--toxin-enzymatic-activity` values for wild type, V875L-like ~1/2.4 DUB hypomorph and catalytically inactive toxin (Beckmann et al. 2021). |
+| `--hypomorph-rates` | `0,0.0005,0.001` | Comma-separated `--hypomorph-rate` values for single-mutation catalytic weakening. |
 | `--output` | `ta_origin_sweep_results.csv` | CSV output path. |
 | `--summary` | `<output stem>_summary.md` | Separate Markdown summary output path. |
 | `--limit` | 0 (disabled) | Internal debug limit on the number of jobs. |
@@ -546,25 +561,31 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and `simbiosis.py` reproduces the same data.
 
 ```powershell
-# Default 864-job sweep (2592 simulations with 3 repeats per job); writes ta_origin_sweep_results.csv and ta_origin_sweep_results_summary.md
+# Default auto grid: one-at-a-time optional profiles (9720 combinations / 38880 jobs / 116640 simulations)
 python ta_origin_sweep.py
+
+# Mutation-off, optional-neutral baseline sweep (216 combinations / 864 jobs)
+python ta_origin_sweep.py --mutation-rates 0 --ci-loss-rates 0 --antitoxin-loss-rates 0 --lgt-rates 0 --recombination-rates 0 --ci-models ta --toxin-enzymatic-activities 1.0 --hypomorph-rates 0
+
+# Exhaustive joint optional factorial (1259712 combinations / 5038848 jobs); use with a scheduler/cluster
+python ta_origin_sweep.py --sweep-design full
 
 # Choose parallelism, output location and three paired trials per combination
 python ta_origin_sweep.py --workers 16 --repeats 3 --output results/ta_origin_sweep.csv
 
-# Focused rare-introduction sweep
+# Focused rare-introduction sweep (still auto; narrow optional lists to reduce further)
 python ta_origin_sweep.py --benefits 0.15,0.30,0.45 --costs 0,0.05 --recruits 0.02,0.05 --migrations 1.0 --prevalences 0.01,0.02,0.05,0.10 --seeds 3 --days 1600 --output results/rare_sweep.csv
 ```
 
-CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, `recruit_rate`, `migration`, `p0`, `rc`, `stop_reason`, `sim_day`, `final_prevalence`, `fixed`, `exact_fixation`, `near_fixation`, `recruited`, `mean_fixation_day`, `mean_final_prevalence`, `complete_final_frequency`, `ci_loss_rate`, `antitoxin_loss_rate`, `lgt_rate`, `recombination_rate`, `ci_model`, `toxin_enzymatic_activity`, `hypomorph_rate`, `functional_ci_final_frequency`, `seconds`, `error`. The CI-turnover and CI-strength columns are singletons at their neutral defaults in the original broad sweep, so the 216-combination / 864-job grid is unchanged unless one of the new axes is supplied.
+CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, `recruit_rate`, `migration`, `p0`, `rc`, `stop_reason`, `sim_day`, `final_prevalence`, `fixed`, `exact_fixation`, `near_fixation`, `recruited`, `mean_fixation_day`, `mean_final_prevalence`, `complete_final_frequency`, `ci_loss_rate`, `antitoxin_loss_rate`, `lgt_rate`, `recombination_rate`, `ci_model`, `toxin_enzymatic_activity`, `hypomorph_rate`, `mutation_rate`, `sweep_design`, `sweep_axis`, `functional_ci_final_frequency`, `seconds`, `error`, `traceback`. `sweep_design` records the resolved grid construction (`full` or `one-at-a-time`), and `sweep_axis` records which optional axis a one-at-a-time deviation belongs to (blank for the baseline profile). Because the default auto design uses one-at-a-time optional profiles, CI-loss, antitoxin-loss, LGT, recombination, CI-model, enzyme-activity and hypomorph-rate breakdowns compare each level only against matched baseline rows plus that same axis's deviations; overall and core-axis summaries use all profiles. Pass explicit comma-separated optional lists to narrow the grid or `--sweep-design full` to evaluate every joint interaction.
 
 `summarize_sweep_rows`, `format_sweep_summary` and `write_sweep_summary` build the separate Markdown summary. It includes:
 
 - **Overall results** per origin: runs, fixed, fixation rate with a 95% Wilson interval, exact/near fixation, eradication, day-limit stops, recruitment, mean fixation day, mean final prevalence, mean complete-complex frequency and mean functional-CI frequency.
 - **Paired outcomes:** toxin-first only, antitoxin-first only, both fixed, neither fixed and the exact two-sided McNemar p-value.
-- **Per-parameter breakdowns** of the same counts, rates, paired outcomes and p-values for each benefit, cost, recruitment rate, migration rate, initial prevalence and the optional CI-gene turnover/strength dimensions (CI loss rate, antitoxin loss rate, LGT rate, recombination rate, CI model, toxin enzymatic activity, hypomorph rate).
+- **Per-parameter breakdowns** of the same counts, rates, paired outcomes and p-values for each benefit, cost, mutation rate, recruitment rate, migration rate, initial prevalence and the optional CI-gene turnover/strength dimensions (CI loss rate, antitoxin loss rate, LGT rate, recombination rate, CI model, toxin enzymatic activity, hypomorph rate). Under the one-at-a-time design, optional-axis breakdowns use matched baseline profiles as described above.
 - **Per-combination results:** one row per parameter combination with both origins' fixed/runs, paired outcome counts and the more frequent fixer, plus the CI-gene turnover/strength axis values when set.
-- Error counts and the number of combinations in which toxin-first, antitoxin-first or both origins fixed at least once.
+- Error counts in the Markdown summary, with per-job error messages and tracebacks written to stderr and the CSV, plus the number of combinations in which toxin-first, antitoxin-first or both origins fixed at least once.
 
 #### Interpreting the McNemar p-value
 

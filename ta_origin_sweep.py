@@ -15,38 +15,55 @@ import contextlib
 import csv
 import io
 import itertools
+import math
 import os
 import re
 import sys
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = "ta_origin_sweep_results.csv"
 REPEATS_PER_JOB = 3
+DEFAULT_MAX_TASKS_PER_CHILD = 1
+SWEEP_DESIGNS = ("auto", "full", "one-at-a-time")
+DEFAULT_SWEEP_DESIGN = "auto"
+AUTO_FULL_FACTORIAL_LIMIT = 20000
 sys.path.insert(0, str(ROOT))
 
 import simbiosis  # noqa: E402
 
-# Default broad sweep: 4 benefits x 3 costs x 3 recruitment rates x
-# 3 migration rates x 2 initial prevalences = 216 combinations.
+# Default core sweep: 4 benefits x 3 costs x 3 mutation rates x
+# 3 recruitment rates x 3 migration rates x 2 initial prevalences
+# = 648 combinations.
 BENEFITS = (0.05, 0.15, 0.30, 0.45)
 COSTS = (0.0, 0.05, 0.10)
+MUTATION_RATES = (0.0, 0.001, 0.01)
 RECRUIT_RATES = (0.005, 0.02, 0.05)
 MIGRATION_RATES = (0.15, 0.5, 1.0)
 PREVALENCES = (0.05, 0.25)
-# Optional CI-gene turnover axes (Martinez et al. 2020).  The singleton
-# defaults preserve the original 216-combination / 864-job broad sweep.
-CI_LOSS_RATES = (0.0,)
-ANTITOXIN_LOSS_RATES = (0.0,)
-LGT_RATES = (0.0,)
-RECOMBINATION_RATES = (0.0,)
-CI_MODELS = ("ta",)
-# CI-strength axes (Beckmann et al. 2021, PNAS 118:e2113271118): toxin
-# enzymatic activity (e.g. 1/2.4 for a V875L-like DUB hypomorph) and
-# per-locus hypomorph mutation rate.  Singleton defaults preserve the grid.
-TOXIN_ENZYMATIC_ACTIVITIES = (1.0,)
-HYPOMORPH_RATES = (0.0,)
+# CI-gene turnover axes (Martinez et al. 2020; Driscoll et al. 2020).
+# Presets use ci_loss 1e-4..5e-4 per birth, antitoxin loss 1e-3 per birth
+# (only after toxin inactivation or with redundant rescue), recombination
+# 1e-3..2e-3 per birth and LGT 1e-3 per day.  Sweep neutral, literature-
+# calibrated and stronger stress values so threshold behaviour is visible.
+CI_LOSS_RATES = (0.0, 0.0001, 0.0005, 0.001)
+ANTITOXIN_LOSS_RATES = (0.0, 0.0005, 0.001)
+LGT_RATES = (0.0, 0.0005, 0.001)
+RECOMBINATION_RATES = (0.0, 0.001, 0.002)
+CI_MODELS = ("ta", "2x1")
+# CI-strength axes (Beckmann et al. 2021, PNAS 118:e2113271118): wild-type
+# activity 1.0, the V875L-like hypomorph (~1/2.4 DUB efficiency, rounded to
+# 0.4167), and a catalytically inactive toxin that still retains antitoxin
+# rescue.  Hypomorph mutation rates bracket the 5e-4 documented example and
+# the 1e-3 rate used in mutation-enabled presets.
+TOXIN_ENZYMATIC_ACTIVITIES = (
+    1.0,
+    round(simbiosis.HYPOMORPH_ACTIVITY_FACTOR, 4),
+    0.0,
+)
+HYPOMORPH_RATES = (0.0, 0.0005, 0.001)
 HYPOTHESES = ("toxin-first", "antitoxin-first")
 CSV_FIELDS = (
     "combo_id",
@@ -76,9 +93,13 @@ CSV_FIELDS = (
     "ci_model",
     "toxin_enzymatic_activity",
     "hypomorph_rate",
+    "mutation_rate",
+    "sweep_design",
+    "sweep_axis",
     "functional_ci_final_frequency",
     "seconds",
     "error",
+    "traceback",
 )
 PARAMETER_DIMENSIONS = (
     ("benefit", "Benefit"),
@@ -93,7 +114,195 @@ PARAMETER_DIMENSIONS = (
     ("ci_model", "CI model"),
     ("toxin_enzymatic_activity", "Toxin enzymatic activity"),
     ("hypomorph_rate", "Hypomorph rate"),
+    ("mutation_rate", "Mutation rate"),
 )
+_OPTIONAL_PARAMETER_KEYS = (
+    "ci_loss_rate",
+    "antitoxin_loss_rate",
+    "lgt_rate",
+    "recombination_rate",
+    "ci_model",
+    "toxin_enzymatic_activity",
+    "hypomorph_rate",
+)
+
+
+def _optional_axis_values(
+    ci_loss_rates: tuple[float, ...],
+    antitoxin_loss_rates: tuple[float, ...],
+    lgt_rates: tuple[float, ...],
+    recombination_rates: tuple[float, ...],
+    ci_models: tuple[str, ...],
+    toxin_enzymatic_activities: tuple[float, ...],
+    hypomorph_rates: tuple[float, ...],
+) -> tuple[tuple[str, tuple], ...]:
+    return (
+        ("ci_loss_rate", ci_loss_rates),
+        ("antitoxin_loss_rate", antitoxin_loss_rates),
+        ("lgt_rate", lgt_rates),
+        ("recombination_rate", recombination_rates),
+        ("ci_model", ci_models),
+        ("toxin_enzymatic_activity", toxin_enzymatic_activities),
+        ("hypomorph_rate", hypomorph_rates),
+    )
+
+
+def _full_factorial_combinations(
+    benefits: tuple[float, ...],
+    costs: tuple[float, ...],
+    recruits: tuple[float, ...],
+    migrations: tuple[float, ...],
+    prevalences: tuple[float, ...],
+    ci_loss_rates: tuple[float, ...],
+    antitoxin_loss_rates: tuple[float, ...],
+    lgt_rates: tuple[float, ...],
+    recombination_rates: tuple[float, ...],
+    ci_models: tuple[str, ...],
+    toxin_enzymatic_activities: tuple[float, ...],
+    hypomorph_rates: tuple[float, ...],
+    mutation_rates: tuple[float, ...],
+) -> int:
+    dimensions = (
+        benefits,
+        costs,
+        recruits,
+        migrations,
+        prevalences,
+        ci_loss_rates,
+        antitoxin_loss_rates,
+        lgt_rates,
+        recombination_rates,
+        ci_models,
+        toxin_enzymatic_activities,
+        hypomorph_rates,
+        mutation_rates,
+    )
+    return math.prod(len(values) for values in dimensions)
+
+
+def _resolve_sweep_design(
+    requested: str,
+    full_combinations: int,
+    limit: int = AUTO_FULL_FACTORIAL_LIMIT,
+) -> str:
+    if requested not in SWEEP_DESIGNS:
+        raise ValueError(f"Unknown sweep design: {requested!r}")
+    if requested == "auto":
+        return "full" if full_combinations <= limit else "one-at-a-time"
+    return requested
+
+
+def _one_at_a_time_profiles(
+    ci_loss_rates: tuple[float, ...],
+    antitoxin_loss_rates: tuple[float, ...],
+    lgt_rates: tuple[float, ...],
+    recombination_rates: tuple[float, ...],
+    ci_models: tuple[str, ...],
+    toxin_enzymatic_activities: tuple[float, ...],
+    hypomorph_rates: tuple[float, ...],
+) -> list[tuple[tuple, str]]:
+    axes = _optional_axis_values(
+        ci_loss_rates,
+        antitoxin_loss_rates,
+        lgt_rates,
+        recombination_rates,
+        ci_models,
+        toxin_enzymatic_activities,
+        hypomorph_rates,
+    )
+    if any(not values for _, values in axes):
+        return []
+    baseline = tuple(values[0] for _, values in axes)
+    profiles = [(baseline, "")]
+    seen = {baseline}
+    for axis_index, (axis_key, values) in enumerate(axes):
+        for value in values[1:]:
+            profile = list(baseline)
+            profile[axis_index] = value
+            profile_tuple = tuple(profile)
+            if profile_tuple in seen:
+                continue
+            seen.add(profile_tuple)
+            profiles.append((profile_tuple, axis_key))
+    return profiles
+
+
+def _iter_parameter_combinations(
+    benefits: tuple[float, ...],
+    costs: tuple[float, ...],
+    recruits: tuple[float, ...],
+    migrations: tuple[float, ...],
+    prevalences: tuple[float, ...],
+    ci_loss_rates: tuple[float, ...],
+    antitoxin_loss_rates: tuple[float, ...],
+    lgt_rates: tuple[float, ...],
+    recombination_rates: tuple[float, ...],
+    ci_models: tuple[str, ...],
+    toxin_enzymatic_activities: tuple[float, ...],
+    hypomorph_rates: tuple[float, ...],
+    mutation_rates: tuple[float, ...],
+    sweep_design: str,
+):
+    if sweep_design == "full":
+        for combination in itertools.product(
+            benefits,
+            costs,
+            recruits,
+            migrations,
+            prevalences,
+            ci_loss_rates,
+            antitoxin_loss_rates,
+            lgt_rates,
+            recombination_rates,
+            ci_models,
+            toxin_enzymatic_activities,
+            hypomorph_rates,
+            mutation_rates,
+        ):
+            yield combination, ""
+        return
+
+    profiles = _one_at_a_time_profiles(
+        ci_loss_rates,
+        antitoxin_loss_rates,
+        lgt_rates,
+        recombination_rates,
+        ci_models,
+        toxin_enzymatic_activities,
+        hypomorph_rates,
+    )
+    for (
+        z,
+        cost,
+        recruit,
+        migration,
+        p0,
+        (profile, sweep_axis),
+        mutation_rate,
+    ) in itertools.product(
+        benefits,
+        costs,
+        recruits,
+        migrations,
+        prevalences,
+        profiles,
+        mutation_rates,
+    ):
+        yield (
+            z,
+            cost,
+            recruit,
+            migration,
+            p0,
+            profile[0],
+            profile[1],
+            profile[2],
+            profile[3],
+            profile[4],
+            profile[5],
+            profile[6],
+            mutation_rate,
+        ), sweep_axis
 
 
 def build_jobs(
@@ -111,31 +320,20 @@ def build_jobs(
     ci_models: tuple[str, ...] = CI_MODELS,
     toxin_enzymatic_activities: tuple[float, ...] = TOXIN_ENZYMATIC_ACTIVITIES,
     hypomorph_rates: tuple[float, ...] = HYPOMORPH_RATES,
+    mutation_rates: tuple[float, ...] = MUTATION_RATES,
+    sweep_design: str = DEFAULT_SWEEP_DESIGN,
 ) -> list[tuple]:
     """Create paired single-hypothesis jobs in deterministic order.
 
     Both hypotheses in a pair receive the same seed and all other parameter
     values; only ``--ta-origin`` differs.  Seeds vary by parameter combination
     and replicate index so terrain/population noise is sampled across the grid.
-    The CI-gene turnover and CI-strength axes default to singleton neutral
-    values so the original campaign shape is unchanged.
+    ``sweep_design='auto'`` uses a full factorial when it fits within
+    ``AUTO_FULL_FACTORIAL_LIMIT`` and otherwise varies each optional axis one
+    at a time around the optional baseline.  Pass ``'full'`` to force every
+    joint interaction or ``'one-at-a-time'`` to reduce the grid explicitly.
     """
-    jobs = []
-    combo_id = 0
-    for (
-        z,
-        cost,
-        recruit,
-        migration,
-        p0,
-        ci_loss_rate,
-        antitoxin_loss_rate,
-        lgt_rate,
-        recombination_rate,
-        ci_model,
-        toxin_enzymatic_activity,
-        hypomorph_rate,
-    ) in itertools.product(
+    full_combinations = _full_factorial_combinations(
         benefits,
         costs,
         recruits,
@@ -148,7 +346,43 @@ def build_jobs(
         ci_models,
         toxin_enzymatic_activities,
         hypomorph_rates,
-    ):
+        mutation_rates,
+    )
+    resolved_design = _resolve_sweep_design(sweep_design, full_combinations)
+    jobs = []
+    combo_id = 0
+    combinations = _iter_parameter_combinations(
+        benefits,
+        costs,
+        recruits,
+        migrations,
+        prevalences,
+        ci_loss_rates,
+        antitoxin_loss_rates,
+        lgt_rates,
+        recombination_rates,
+        ci_models,
+        toxin_enzymatic_activities,
+        hypomorph_rates,
+        mutation_rates,
+        resolved_design,
+    )
+    for parameter_values, sweep_axis in combinations:
+        (
+            z,
+            cost,
+            recruit,
+            migration,
+            p0,
+            ci_loss_rate,
+            antitoxin_loss_rate,
+            lgt_rate,
+            recombination_rate,
+            ci_model,
+            toxin_enzymatic_activity,
+            hypomorph_rate,
+            mutation_rate,
+        ) = parameter_values
         for seed_index in range(seed_count):
             seed = 1000 + combo_id * 10 + seed_index
             for hypothesis in HYPOTHESES:
@@ -171,6 +405,9 @@ def build_jobs(
                         ci_model,
                         toxin_enzymatic_activity,
                         hypomorph_rate,
+                        mutation_rate,
+                        resolved_design,
+                        sweep_axis,
                     )
                 )
         combo_id += 1
@@ -199,6 +436,9 @@ def run_job(job: tuple) -> dict:
         ci_model,
         toxin_enzymatic_activity,
         hypomorph_rate,
+        mutation_rate,
+        sweep_design,
+        sweep_axis,
     ) = job
     if hasattr(simbiosis, "_TERRAIN_CACHE"):
         simbiosis._TERRAIN_CACHE.clear()
@@ -207,6 +447,7 @@ def run_job(job: tuple) -> dict:
         "--ta-origin", hypothesis,
         "--ta-origin-effect", str(z),
         "--metabolic-cost", str(cost),
+        "--mutation-rate", str(mutation_rate),
         "--ta-recruit-rate", str(recruit),
         "--migration-rate", str(migration),
         "--infected-males", str(p0),
@@ -236,6 +477,9 @@ def run_job(job: tuple) -> dict:
         "ci_model": ci_model,
         "toxin_enzymatic_activity": toxin_enzymatic_activity,
         "hypomorph_rate": hypomorph_rate,
+        "mutation_rate": mutation_rate,
+        "sweep_design": sweep_design,
+        "sweep_axis": sweep_axis,
     }
     buf = io.StringIO()
     started = time.perf_counter()
@@ -243,9 +487,14 @@ def run_job(job: tuple) -> dict:
         with contextlib.redirect_stdout(buf):
             rc = simbiosis.main(args)
     except Exception as exc:  # pragma: no cover - surfaced as a CSV error row
+        try:
+            error_traceback = traceback.format_exc()
+        except Exception:
+            error_traceback = f"{type(exc).__name__}: {exc}"
         return {
             **base,
-            "rc": 1, "error": repr(exc), "seconds": time.perf_counter() - started,
+            "rc": 1, "error": repr(exc), "traceback": error_traceback,
+            "seconds": time.perf_counter() - started,
         }
     elapsed = time.perf_counter() - started
     text = buf.getvalue()
@@ -266,7 +515,8 @@ def run_job(job: tuple) -> dict:
     if not finished or not summary:
         return {
             **base,
-            "rc": rc, "error": "parse failure", "seconds": elapsed,
+            "rc": rc, "error": "parse failure", "traceback": "",
+            "seconds": elapsed,
         }
     final_ratio = finished.group(3)
     mean_day = summary.group(6)
@@ -299,6 +549,7 @@ def run_job(job: tuple) -> dict:
         ),
         "seconds": elapsed,
         "error": "",
+        "traceback": "",
     }
 
 
@@ -388,21 +639,43 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
     valid = [row for row in rows if not row.get("error")]
     errors = len(rows) - len(valid)
     overall = _summarize_rows(valid)
+    designs = {
+        str(row.get("sweep_design") or "full")
+        for row in valid
+    }
+    if not designs:
+        sweep_design = "full"
+    elif len(designs) == 1:
+        sweep_design = next(iter(designs))
+    else:
+        sweep_design = "mixed"
 
     by_parameter: dict[str, list[dict]] = {}
     for key, _ in PARAMETER_DIMENSIONS:
         entries = []
-        for value in _unique_parameter_values(valid, key):
+        parameter_rows = valid
+        if (
+            sweep_design == "one-at-a-time"
+            and key in _OPTIONAL_PARAMETER_KEYS
+        ):
+            # In the one-at-a-time design, compare each optional level only
+            # with the matched baseline profile and rows for this same axis.
+            parameter_rows = [
+                row
+                for row in valid
+                if str(row.get("sweep_axis") or "") in ("", key)
+            ]
+        for value in _unique_parameter_values(parameter_rows, key):
             if key == "ci_model":
                 subset = [
                     row
-                    for row in valid
+                    for row in parameter_rows
                     if str(row.get(key, "")) == value
                 ]
             else:
                 subset = [
                     row
-                    for row in valid
+                    for row in parameter_rows
                     if _as_float(row.get(key)) == value
                 ]
             entries.append({"value": value, "summary": _summarize_rows(subset)})
@@ -446,6 +719,11 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
                 "hypomorph_rate": _as_float(
                     first.get("hypomorph_rate"), 0.0
                 ),
+                "mutation_rate": _as_float(
+                    first.get("mutation_rate"), 0.0
+                ),
+                "sweep_design": first.get("sweep_design") or "full",
+                "sweep_axis": first.get("sweep_axis") or "",
                 "summary": _summarize_rows(subset),
             }
         )
@@ -455,6 +733,7 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
         "validSimulations": len(valid),
         "errors": errors,
         "combinationCount": len(combination_summaries),
+        "sweepDesign": sweep_design,
         "pairedTrials": overall["pairedTrials"],
         "overall": overall,
         "byParameter": by_parameter,
@@ -520,6 +799,7 @@ def format_sweep_summary(summary: dict) -> str:
         f"- Simulations: {summary['validSimulations']}/{summary['simulations']} valid "
         f"({summary['errors']} errors)",
         f"- Parameter combinations: {summary['combinationCount']}",
+        f"- Sweep design: {summary.get('sweepDesign', 'full')}",
         f"- Paired trials: {summary['pairedTrials']}",
         f"- Overall winner: {overall['winner']}",
         f"- Exact McNemar p-value: {_fmt_p(overall.get('mcnemarExactP'))}",
@@ -609,11 +889,11 @@ def format_sweep_summary(summary: dict) -> str:
                 "",
                 "| Combo | Benefit | Cost | Recruit | Migration | p0 | "
                 "CI loss | Antitoxin loss | LGT | Recomb | CI model | "
-                "Enzyme | Hypomorph | "
+                "Enzyme | Hypomorph | Mutation | "
                 "Toxin fixed/runs | Antitoxin fixed/runs | Toxin-only | "
                 "Antitoxin-only | Both | Neither | Winner |",
                 "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-                "---: | ---: | --- | ---: | ---: | "
+                "---: | ---: | --- | ---: | ---: | ---: | "
                 "---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
@@ -635,6 +915,7 @@ def format_sweep_summary(summary: dict) -> str:
                 f"{_fmt_param(entry.get('ci_model'))} | "
                 f"{_fmt_param(entry.get('toxin_enzymatic_activity'))} | "
                 f"{_fmt_param(entry.get('hypomorph_rate'))} | "
+                f"{_fmt_param(entry.get('mutation_rate'))} | "
                 f"{_fmt_fixed_fraction(toxin)} | "
                 f"{_fmt_fixed_fraction(antitoxin)} | "
                 f"{sub_paired['toxinFirstOnly']} | "
@@ -662,6 +943,7 @@ def format_run_plan(
     paired_trials: int,
     repeats_per_job: int,
     workers: int,
+    sweep_design: str | None = None,
 ) -> str:
     total_simulations = job_count * repeats_per_job
     combo_word = "combination" if combinations == 1 else "combinations"
@@ -670,13 +952,16 @@ def format_run_plan(
     repeat_word = "repeat" if repeats_per_job == 1 else "repeats"
     job_word = "job" if job_count == 1 else "jobs"
     worker_word = "worker" if workers == 1 else "workers"
-    return (
+    plan = (
         f"Running {total_simulations} simulations "
         f"({combinations} parameter {combo_word} x {paired_trials} paired "
         f"{trial_word} per combination x {len(HYPOTHESES)} {origin_word} x "
         f"{repeats_per_job} {repeat_word} per job = {job_count} {job_word}) "
         f"on {workers} {worker_word}."
     )
+    if sweep_design is not None:
+        plan += f" Sweep design: {sweep_design}."
+    return plan
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -686,10 +971,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "parallel, write one CSV row per sweep job, and write a separate "
             "Markdown summary. Each parameter combination is run for "
             "multiple paired seeds/trials, and each job is passed to "
-            f"simbiosis.py with --repeats {REPEATS_PER_JOB}. Default grid: "
-            "216 combinations x 2 paired trials x 2 origins x "
-            f"{REPEATS_PER_JOB} repeats per job = 2592 simulations (864 jobs) "
-            "at 1600 days."
+            f"simbiosis.py with --repeats {REPEATS_PER_JOB}. The default "
+            "auto design uses one-at-a-time optional-axis profiles (9720 "
+            "combinations x 2 paired trials x 2 origins x 3 repeats per job "
+            "= 116640 simulations / 38880 jobs); pass --sweep-design full "
+            "for the exhaustive 1259712-combination joint factorial."
         )
     )
     parser.add_argument(
@@ -697,6 +983,16 @@ def build_argument_parser() -> argparse.ArgumentParser:
         type=int,
         default=min(16, os.cpu_count() or 1),
         help="Parallel worker processes (default: min(16, CPU count)).",
+    )
+    parser.add_argument(
+        "--max-tasks-per-child",
+        type=int,
+        default=DEFAULT_MAX_TASKS_PER_CHILD,
+        help=(
+            "Recycle each worker process after this many jobs "
+            f"(default: {DEFAULT_MAX_TASKS_PER_CHILD}; use a larger value "
+            "to reduce process-start overhead)."
+        ),
     )
     parser.add_argument(
         "--seeds",
@@ -715,9 +1011,29 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=1600,
         help="Maximum days per simulation (default: 1600).",
     )
+    parser.add_argument(
+        "--sweep-design",
+        choices=SWEEP_DESIGNS,
+        default=DEFAULT_SWEEP_DESIGN,
+        help=(
+            "Grid construction: 'auto' uses the full joint factorial when it "
+            f"has at most {AUTO_FULL_FACTORIAL_LIMIT} combinations, otherwise "
+            "varies each optional CI axis one at a time around the baseline; "
+            "'full' forces every joint combination; 'one-at-a-time' forces "
+            "the reduced design."
+        ),
+    )
     parser.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--benefits", default=None)
     parser.add_argument("--costs", default=None)
+    parser.add_argument(
+        "--mutation-rates",
+        default=None,
+        help=(
+            "Comma-separated --mutation-rate values (default "
+            "0,0.001,0.01; per-trait per-birth mutation probability)."
+        ),
+    )
     parser.add_argument("--recruits", default=None)
     parser.add_argument("--migrations", default=None)
     parser.add_argument("--prevalences", default=None)
@@ -725,16 +1041,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--ci-loss-rates",
         default=None,
         help=(
-            "Optional comma-separated --ci-loss-rate values (default 0; "
-            "Martinez et al. 2020 cifB pseudogenization)."
+            "Optional comma-separated --ci-loss-rate values "
+            "(default 0,0.0001,0.0005,0.001; Martinez et al. 2020 cifB "
+            "pseudogenization)."
         ),
     )
     parser.add_argument(
         "--antitoxin-loss-rates",
         default=None,
         help=(
-            "Optional comma-separated --antitoxin-loss-rate values (default 0; "
-            "conditional cifA loss after cifB)."
+            "Optional comma-separated --antitoxin-loss-rate values "
+            "(default 0,0.0005,0.001; conditional cifA loss after cifB)."
         ),
     )
     parser.add_argument(
@@ -742,7 +1059,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional comma-separated --lgt-rate values for intact-tandem "
-            "horizontal transfer (default 0)."
+            "horizontal transfer (default 0,0.0005,0.001)."
         ),
     )
     parser.add_argument(
@@ -750,29 +1067,33 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional comma-separated --cif-recombination-rate values "
-            "(default 0)."
+            "(default 0,0.001,0.002)."
         ),
     )
     parser.add_argument(
         "--ci-models",
         default=None,
-        help="Optional comma-separated --ci-model values ta,2x1 (default ta).",
+        help=(
+            "Optional comma-separated --ci-model values "
+            "(default ta,2x1)."
+        ),
     )
     parser.add_argument(
         "--toxin-enzymatic-activities",
         default=None,
         help=(
             "Optional comma-separated --toxin-enzymatic-activity values "
-            "(default 1.0; e.g. 0.4167 for a V875L-like DUB hypomorph, "
-            "Beckmann et al. 2021)."
+            "(default 1.0,0.4167,0.0: wild type, V875L-like hypomorph and "
+            "catalytically inactive toxin; Beckmann et al. 2021)."
         ),
     )
     parser.add_argument(
         "--hypomorph-rates",
         default=None,
         help=(
-            "Optional comma-separated --hypomorph-rate values (default 0; "
-            "single-mutation catalytic weakening, Beckmann et al. 2021)."
+            "Optional comma-separated --hypomorph-rate values "
+            "(default 0,0.0005,0.001; single-mutation catalytic weakening, "
+            "Beckmann et al. 2021)."
         ),
     )
     parser.add_argument(
@@ -800,6 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--days must not be negative.")
     if args.workers < 1:
         parser.error("--workers must be at least 1.")
+    if args.max_tasks_per_child < 1:
+        parser.error("--max-tasks-per-child must be at least 1.")
 
     def floats(text, default):
         if text is None:
@@ -815,27 +1138,60 @@ def main(argv: list[str] | None = None) -> int:
             part.strip() for part in text.split(",") if part.strip()
         )
 
+    benefit_values = floats(args.benefits, BENEFITS)
+    cost_values = floats(args.costs, COSTS)
+    mutation_values = floats(args.mutation_rates, MUTATION_RATES)
+    recruit_values = floats(args.recruits, RECRUIT_RATES)
+    migration_values = floats(args.migrations, MIGRATION_RATES)
+    prevalence_values = floats(args.prevalences, PREVALENCES)
+    ci_loss_values = floats(args.ci_loss_rates, CI_LOSS_RATES)
+    antitoxin_loss_values = floats(
+        args.antitoxin_loss_rates, ANTITOXIN_LOSS_RATES
+    )
+    lgt_values = floats(args.lgt_rates, LGT_RATES)
+    recombination_values = floats(
+        args.recombination_rates, RECOMBINATION_RATES
+    )
+    ci_model_values = strings(args.ci_models, CI_MODELS)
+    toxin_activity_values = floats(
+        args.toxin_enzymatic_activities, TOXIN_ENZYMATIC_ACTIVITIES
+    )
+    hypomorph_values = floats(args.hypomorph_rates, HYPOMORPH_RATES)
+    full_combinations = _full_factorial_combinations(
+        benefit_values,
+        cost_values,
+        recruit_values,
+        migration_values,
+        prevalence_values,
+        ci_loss_values,
+        antitoxin_loss_values,
+        lgt_values,
+        recombination_values,
+        ci_model_values,
+        toxin_activity_values,
+        hypomorph_values,
+        mutation_values,
+    )
+    resolved_design = _resolve_sweep_design(
+        args.sweep_design, full_combinations
+    )
     jobs = build_jobs(
         args.seeds,
         args.days,
-        benefits=floats(args.benefits, BENEFITS),
-        costs=floats(args.costs, COSTS),
-        recruits=floats(args.recruits, RECRUIT_RATES),
-        migrations=floats(args.migrations, MIGRATION_RATES),
-        prevalences=floats(args.prevalences, PREVALENCES),
-        ci_loss_rates=floats(args.ci_loss_rates, CI_LOSS_RATES),
-        antitoxin_loss_rates=floats(
-            args.antitoxin_loss_rates, ANTITOXIN_LOSS_RATES
-        ),
-        lgt_rates=floats(args.lgt_rates, LGT_RATES),
-        recombination_rates=floats(
-            args.recombination_rates, RECOMBINATION_RATES
-        ),
-        ci_models=strings(args.ci_models, CI_MODELS),
-        toxin_enzymatic_activities=floats(
-            args.toxin_enzymatic_activities, TOXIN_ENZYMATIC_ACTIVITIES
-        ),
-        hypomorph_rates=floats(args.hypomorph_rates, HYPOMORPH_RATES),
+        benefits=benefit_values,
+        costs=cost_values,
+        mutation_rates=mutation_values,
+        recruits=recruit_values,
+        migrations=migration_values,
+        prevalences=prevalence_values,
+        ci_loss_rates=ci_loss_values,
+        antitoxin_loss_rates=antitoxin_loss_values,
+        lgt_rates=lgt_values,
+        recombination_rates=recombination_values,
+        ci_models=ci_model_values,
+        toxin_enzymatic_activities=toxin_activity_values,
+        hypomorph_rates=hypomorph_values,
+        sweep_design=resolved_design,
     )
     if args.limit:
         jobs = jobs[: args.limit]
@@ -849,17 +1205,34 @@ def main(argv: list[str] | None = None) -> int:
             args.seeds,
             REPEATS_PER_JOB,
             args.workers,
+            resolved_design,
         ),
         flush=True,
     )
     rows = []
     started = time.perf_counter()
     with concurrent.futures.ProcessPoolExecutor(
-        max_workers=args.workers
+        max_workers=args.workers,
+        max_tasks_per_child=args.max_tasks_per_child,
     ) as pool:
         futures = [pool.submit(run_job, job) for job in jobs]
         for future in concurrent.futures.as_completed(futures):
-            rows.append(future.result())
+            row = future.result()
+            rows.append(row)
+            if row.get("error"):
+                print(
+                    f"ERROR: combo {row.get('combo_id')} "
+                    f"{row.get('hypothesis')} seed={row.get('seed')}: "
+                    f"{row['error']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if row.get("traceback"):
+                    print(
+                        row["traceback"].rstrip(),
+                        file=sys.stderr,
+                        flush=True,
+                    )
             if len(rows) % 40 == 0 or len(rows) == len(jobs):
                 elapsed = time.perf_counter() - started
                 rate = len(rows) / elapsed if elapsed else 0
