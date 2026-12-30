@@ -613,6 +613,12 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 
 Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and simulator version reproduces the same data.
 
+To regenerate the Markdown summary from an existing results CSV without rerunning the simulations, use [`ta_origin_sweep_summary.py`](./ta_origin_sweep_summary.py):
+
+```powershell
+python ta_origin_sweep_summary.py ta_origin_sweep_results.csv --output ta_origin_sweep_results_summary.md
+```
+
 ```powershell
 # Default auto grid: one-at-a-time optional profiles (13608 combinations / 54432 jobs / 54432 simulations)
 python ta_origin_sweep.py

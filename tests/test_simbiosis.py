@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import glob
 import json
 import math
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import simbiosis  # noqa: E402
 from simbiosis_core import helpers as simbiosis_helpers  # noqa: E402
 import ta_origin_sweep  # noqa: E402
+import ta_origin_sweep_summary  # noqa: E402
 
 
 def test_generate_terrain_uses_perlin_layers_and_target_water_fraction():
@@ -2805,6 +2807,72 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
     assert {job[20] for job in small} == {""}
 
 
+def test_ta_origin_sweep_summary_script_reads_results_csv(tmp_path):
+    csv_path = tmp_path / "results.csv"
+    output_path = tmp_path / "custom_summary.md"
+    fields = ta_origin_sweep.CSV_FIELDS
+    base = {field: "" for field in fields}
+    rows = []
+    for hypothesis, fixed in (
+        ("toxin-first", "1"),
+        ("antitoxin-first", "0"),
+    ):
+        row = dict(base)
+        row.update(
+            {
+                "combo_id": "0",
+                "hypothesis": hypothesis,
+                "seed": "1000",
+                "seed_index": "0",
+                "benefit": "0.15",
+                "cost": "0.0",
+                "recruit_rate": "0.02",
+                "migration": "0.5",
+                "elevation_traversal_probability": "0.25",
+                "p0": "0.25",
+                "sim_day": "10",
+                "stop_reason": "near_fixation" if fixed == "1" else "day_limit",
+                "final_prevalence": "0.99" if fixed == "1" else "0.2",
+                "fixed": fixed,
+                "exact_fixation": "0",
+                "near_fixation": fixed,
+                "recruited": "1",
+                "mean_fixation_day": "8.0" if fixed == "1" else "",
+                "mean_final_prevalence": "0.99" if fixed == "1" else "0.2",
+                "complete_final_frequency": "0.8" if fixed == "1" else "0.1",
+                "ci_loss_rate": "0.0",
+                "antitoxin_loss_rate": "0.0",
+                "lgt_rate": "0.0",
+                "recombination_rate": "0.0",
+                "ci_model": "ta",
+                "toxin_enzymatic_activity": "1.0",
+                "hypomorph_rate": "0.0",
+                "mutation_rate": "0.0",
+                "sweep_design": "one-at-a-time",
+                "sweep_axis": "",
+                "functional_ci_final_frequency": "0.8" if fixed == "1" else "0.1",
+                "mean_migration_distance": "1.5",
+                "migration_distance_observations": "100",
+                "seconds": "0.1",
+                "error": "",
+                "traceback": "",
+            }
+        )
+        rows.append(row)
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    rc = ta_origin_sweep_summary.main(
+        [str(csv_path), "--output", str(output_path)]
+    )
+    assert rc == 0
+    text = output_path.read_text(encoding="utf-8")
+    assert "## Overall results" in text
+    assert "## Per-combination results" in text
+
+
 def test_ta_origin_sweep_resolves_auto_full_factorial_limit():
     resolve = ta_origin_sweep._resolve_sweep_design
     limit = ta_origin_sweep.AUTO_FULL_FACTORIAL_LIMIT
@@ -2920,6 +2988,13 @@ def test_origin_summary_reports_wilson_ci_and_mcnemar_p_value():
         0.02651683, rel=1e-5
     )
     assert simbiosis._mcnemar_exact_p(0, 0) == 1.0
+    # Large sweeps can have tens of thousands of discordant pairs; the
+    # calculation must not convert 2**n to a float.
+    assert simbiosis._mcnemar_exact_p(10000, 10000) == 1.0
+    large_p = simbiosis._mcnemar_exact_p(10000, 11000)
+    assert math.isfinite(large_p)
+    assert 0.0 <= large_p <= 1.0
+    assert simbiosis._mcnemar_exact_p(0, 2000) == 0.0
 
     record = {
         "hypothesis": "toxin-first",

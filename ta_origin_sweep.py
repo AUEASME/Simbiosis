@@ -723,20 +723,17 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
             entries.append({"value": value, "summary": _summarize_rows(subset)})
         by_parameter[key] = entries
 
-    combo_ids = sorted(
-        {
-            combo_id
-            for combo_id in (_as_int(row.get("combo_id")) for row in valid)
-            if combo_id is not None
-        }
-    )
+    # Group rows by combo id in one pass.  Scanning the full results table
+    # once per combination is O(combinations * rows) and becomes minutes-long
+    # for the default auto grid (tens of thousands of combinations/rows).
+    combo_rows: dict[int, list[dict]] = {}
+    for row in valid:
+        combo_id = _as_int(row.get("combo_id"))
+        if combo_id is not None:
+            combo_rows.setdefault(combo_id, []).append(row)
     combination_summaries: list[dict] = []
-    for combo_id in combo_ids:
-        subset = [
-            row
-            for row in valid
-            if _as_int(row.get("combo_id")) == combo_id
-        ]
+    for combo_id in sorted(combo_rows):
+        subset = combo_rows[combo_id]
         first = subset[0]
         combination_summaries.append(
             {

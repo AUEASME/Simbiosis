@@ -119,11 +119,40 @@ def _mcnemar_exact_p(
     """
     b = max(0, int(toxin_first_only))
     c = max(0, int(antitoxin_first_only))
-    discordant = b + c
-    if discordant == 0:
+    n = b + c
+    if n == 0:
         return 1.0
-    tail = sum(math.comb(discordant, k) for k in range(0, min(b, c) + 1))
-    return min(1.0, 2.0 * tail / (2 ** discordant))
+    m = min(b, c)
+    # The two-sided tail already exceeds one when m >= n/2; capping early
+    # avoids summing a huge binomial tail for large sweeps.
+    if 2 * m >= n:
+        return 1.0
+
+    # Compute the lower binomial tail in log space, scaled by its largest
+    # term C(n, m).  Working with C(n, m) and backward ratios avoids creating
+    # enormous integers and avoids converting 2**n to float (which overflows
+    # once n is larger than about 1024).
+    log_largest = (
+        math.lgamma(n + 1)
+        - math.lgamma(m + 1)
+        - math.lgamma(n - m + 1)
+    )
+    scaled_tail = 1.0
+    term = 1.0
+    for k in range(m, 0, -1):
+        term *= k / (n - k + 1)
+        scaled_tail += term
+    log_p = (
+        math.log(2.0)
+        + math.log(scaled_tail)
+        + log_largest
+        - n * math.log(2.0)
+    )
+    if log_p >= 0.0:
+        return 1.0
+    if log_p < -745.0:
+        return 0.0
+    return math.exp(log_p)
 
 
 def _summarize_origin_records(records: list[dict[str, object]]) -> dict:
