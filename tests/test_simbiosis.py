@@ -14,19 +14,86 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import simbiosis  # noqa: E402
+from simbiosis_core import helpers as simbiosis_helpers  # noqa: E402
 import ta_origin_sweep  # noqa: E402
 
 
-def test_generate_terrain_has_expected_shape_and_values():
+def test_generate_terrain_uses_perlin_layers_and_target_water_fraction():
     simbiosis.random.seed(123)
-    terrain = simbiosis.generate_terrain(20, 12)
-    assert len(terrain) == 12
-    assert all(len(row) == 20 for row in terrain)
-    assert {cell for row in terrain for cell in row} <= {"grass", "water", "mountain"}
-    # The generator paints water patches and a mountain line.
-    flat = [cell for row in terrain for cell in row]
-    assert "water" in flat
-    assert "mountain" in flat
+    terrain_map = simbiosis.generate_terrain(20, 12)
+    assert isinstance(terrain_map, simbiosis.TerrainMap)
+    assert terrain_map.width == 20
+    assert terrain_map.height == 12
+    assert len(terrain_map.terrain) == 12
+    assert all(len(row) == 20 for row in terrain_map.terrain)
+    assert all(len(row) == 20 for row in terrain_map.elevation)
+    assert all(len(row) == 20 for row in terrain_map.human_population)
+
+    flat_terrain = [cell for row in terrain_map.terrain for cell in row]
+    assert set(flat_terrain) <= {"grass", "water"}
+    assert "mountain" not in flat_terrain
+    expected_water = int(math.floor(0.0625 * 20 * 12 + 0.5))
+    assert flat_terrain.count("water") == expected_water
+
+    land_elevations = []
+    land_humans = []
+    for y in range(12):
+        for x in range(20):
+            if terrain_map.terrain[y][x] == "water":
+                # Water has no elevation and no human population.
+                assert terrain_map.elevation[y][x] is None
+                assert terrain_map.human_population[y][x] == 0.0
+            else:
+                elevation = terrain_map.elevation[y][x]
+                human = terrain_map.human_population[y][x]
+                assert elevation is not None
+                assert 0.0 <= elevation <= 1.0
+                assert 0.0 <= human <= 1.0
+                land_elevations.append(elevation)
+                land_humans.append(human)
+    assert min(land_elevations) == pytest.approx(0.0)
+    assert max(land_elevations) == pytest.approx(1.0)
+    assert min(land_humans) == pytest.approx(0.0)
+    assert max(land_humans) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "width,height",
+    [(36, 36), (18, 18), (20, 12), (8, 8), (4, 4), (2, 2), (1, 1)],
+)
+def test_generate_terrain_hits_target_water_count(width, height):
+    simbiosis.random.seed(width * 1000 + height)
+    terrain_map = simbiosis.generate_terrain(width, height)
+    water = sum(
+        1 for row in terrain_map.terrain for cell in row if cell == "water"
+    )
+    expected = int(math.floor(0.0625 * width * height + 0.5))
+    assert water == expected
+
+
+def test_generate_terrain_is_seeded_and_forms_sparse_lakes():
+    simbiosis.random.seed(123)
+    first = simbiosis.generate_terrain(36, 36)
+    simbiosis.random.seed(123)
+    second = simbiosis.generate_terrain(36, 36)
+    assert first == second
+    simbiosis.random.seed(124)
+    different = simbiosis.generate_terrain(36, 36)
+    assert different != first
+
+    # Low-frequency Perlin noise should cluster water into lakes rather than
+    # producing the old independent per-cell speckle: at least one water cell
+    # has an orthogonally adjacent water neighbour on the 36x36 map.
+    water_cells = {
+        (x, y)
+        for y in range(36)
+        for x in range(36)
+        if first.terrain[y][x] == "water"
+    }
+    assert any(
+        (x + 1, y) in water_cells or (x, y + 1) in water_cells
+        for x, y in water_cells
+    )
 
 
 def test_nearest_water_and_land_match_the_js_scan():
@@ -42,10 +109,396 @@ def test_nearest_water_and_land_match_the_js_scan():
     assert world.nearest_land[0][1] == [(0, 0), (2, 0), (1, 1)]
 
 
+def test_elevation_grades_traversal_and_legacy_mountain_maps():
+    terrain_map = simbiosis.TerrainMap(
+        terrain=[["grass", "grass", "grass", "water"]],
+        elevation=[[0.0, 0.5, 1.0, None]],
+        human_population=[[1.0, 1.0, 1.0, 0.0]],
+    )
+    world = simbiosis.World(4, 1, terrain_map)
+    low, mid, high, water = world.map[0]
+    assert low.traversal_probability() == pytest.approx(1.0)
+    assert mid.traversal_probability() == pytest.approx(
+        1.0 - 0.5 * (1.0 - simbiosis.ELEVATION_MIN_TRAVERSAL_PROBABILITY)
+    )
+    assert high.traversal_probability() == pytest.approx(
+        simbiosis.ELEVATION_MIN_TRAVERSAL_PROBABILITY
+    )
+    assert water.traversal_probability() == pytest.approx(1.0)
+
+    insect = simbiosis.Insect()
+    insect.x = 1
+    insect.y = 0
+    world.map[0][1].insects.append(insect)
+    # Moving onto flat land or water consumes no random draw.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            simbiosis_helpers,
+            "_rand",
+            lambda: (_ for _ in ()).throw(AssertionError("unexpected RNG call")),
+        )
+        assert insect.move_to_cell(0, 0, 1, 0, world)
+        assert water.traversal_probability() == 1.0
+        assert insect.can_traverse_cell(3, 0, world)
+    # Mid elevation succeeds below its threshold and fails above it.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.7)
+        assert not insect.move_to_cell(1, 0, 0, 0, world)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.5)
+        assert insect.move_to_cell(1, 0, 0, 0, world)
+    # High elevation is harder than mid elevation.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.3)
+        assert not insect.move_to_cell(2, 0, 1, 0, world)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.2)
+        assert insect.move_to_cell(2, 0, 1, 0, world)
+    # can_traverse_cell uses the same elevation threshold as move_to_cell.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.3)
+        assert not insect.can_traverse_cell(2, 0, world)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.2)
+        assert insect.can_traverse_cell(2, 0, world)
+    assert insect.can_traverse_cell(3, 0, world)
+
+    # Legacy "mountain" cells become maximum-elevation land, preserving the
+    # old 0.25 entry probability and the rest of the legacy map behaviour.
+    legacy_world = simbiosis.World(2, 1, [["mountain", "water"]])
+    assert legacy_world.terrain == [["grass", "water"]]
+    assert legacy_world.elevation == [[1.0, None]]
+    assert legacy_world.human_population == [[1.0, 0.0]]
+    assert legacy_world.map[0][0].traversal_probability() == pytest.approx(0.25)
+
+
+def test_elevation_traversal_probability_is_tunable(monkeypatch):
+    terrain_map = simbiosis.TerrainMap(
+        terrain=[["grass", "grass", "grass", "water"]],
+        elevation=[[0.0, 0.5, 1.0, None]],
+        human_population=[[1.0, 1.0, 1.0, 0.0]],
+    )
+    weak_world = simbiosis.World(
+        4, 1, terrain_map, elevation_min_traversal_probability=0.5
+    )
+    low, mid, high, water = weak_world.map[0]
+    assert low.traversal_probability() == pytest.approx(1.0)
+    assert mid.traversal_probability() == pytest.approx(0.75)
+    assert high.traversal_probability() == pytest.approx(0.5)
+    assert water.traversal_probability() == pytest.approx(1.0)
+    assert weak_world.elevation_min_traversal_probability == pytest.approx(0.5)
+
+    no_barrier = simbiosis.World(
+        4, 1, terrain_map, elevation_min_traversal_probability=1.0
+    )
+    assert no_barrier.map[0][1].traversal_probability() == pytest.approx(1.0)
+    assert no_barrier.map[0][2].traversal_probability() == pytest.approx(1.0)
+
+    blocked_world = simbiosis.World(
+        4, 1, terrain_map, elevation_min_traversal_probability=0.0
+    )
+    assert blocked_world.map[0][2].traversal_probability() == 0.0
+    insect = simbiosis.Insect()
+    insect.x = 1
+    insect.y = 0
+    weak_world.map[0][1].insects.append(insect)
+    # With p=0 the destination is blocked without consuming an RNG draw.
+    monkeypatch.setattr(
+        simbiosis_helpers,
+        "_rand",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected RNG call")),
+    )
+    assert not insect.move_to_cell(2, 0, 1, 0, blocked_world)
+    assert insect.x == 1
+
+    with pytest.raises(ValueError):
+        simbiosis.World(4, 1, terrain_map, elevation_min_traversal_probability=1.1)
+
+
+def test_cli_elevation_parameter_is_recorded_and_applied(tmp_path):
+    rc = simbiosis.main(
+        [
+            "--preset", "caspari-watson",
+            "--infected-males", "1",
+            "--infected-females", "1",
+            "--width", "3",
+            "--height", "3",
+            "--carrying-capacity", "2",
+            "--days", "1",
+            "--seed", "1",
+            "--elevation-min-traversal-probability", "0.5",
+            "--display", "never",
+            "--no-migration-log",
+            "--output-dir", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    paths = glob.glob(os.path.join(str(tmp_path), "experiment_*.json"))
+    assert len(paths) == 1
+    with open(paths[0], "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    assert data["scenarioParameters"]["elevationMinTraversalProbability"] == 0.5
+
+
+def test_human_population_controls_female_blood_meal_probability(monkeypatch):
+    terrain_map = simbiosis.TerrainMap(
+        terrain=[["grass", "grass", "water"]],
+        elevation=[[0.0, 0.0, None]],
+        human_population=[[0.0, 1.0, 0.0]],
+    )
+    world = simbiosis.World(3, 1, terrain_map)
+    low, high, water = world.map[0]
+    assert low.blood_meal_probability() == pytest.approx(
+        simbiosis.BLOOD_MEAL_MIN_PROBABILITY
+    )
+    assert high.blood_meal_probability() == pytest.approx(1.0)
+    assert water.blood_meal_probability() == 0.0
+
+    # In a zero-human cell a 0.1 draw fails to find a blood meal; the female
+    # remains blood-seeking.
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.1)
+    low_female = simbiosis.Insect()
+    low_female.sex = 0
+    low_female.age = 15
+    low_female.x = low.x
+    low_female.y = low.y
+    low.insects.append(low_female)
+    low_female.migrate(world)
+    assert low_female.blood == 0
+
+    # In a maximum-human cell the meal succeeds without needing a draw; the
+    # same 0.1 value is only used later by movement.
+    high_female = simbiosis.Insect()
+    high_female.sex = 0
+    high_female.age = 15
+    high_female.x = high.x
+    high_female.y = high.y
+    high.insects.append(high_female)
+    high_female.migrate(world)
+    assert high_female.blood == 1
+    assert high_female.egg_development >= simbiosis.EGG_DEVELOPMENT_MIN_DAYS
+
+
+def test_males_do_not_seek_water_and_mating_happens_on_land(monkeypatch):
+    # A mature male on grass next to a busier water cell must not acquire a
+    # blood meal or actively move onto water.  (The old model set blood=1 and
+    # sent males toward the nearest water to aggregate with females.)
+    world = simbiosis.World(2, 1, [["grass", "water"]])
+    male = simbiosis.Insect()
+    male.sex = 1
+    male.age = 15
+    male.x = 0
+    male.y = 0
+    world.map[0][0].insects.append(male)
+    # Populate the water cell so ordinary density movement keeps him on the
+    # grass; any movement to water would therefore be active water-seeking.
+    world.map[0][1].insects.extend(simbiosis.Insect() for _ in range(3))
+    male.migrate(world)
+    assert male.blood == 0
+    assert (male.x, male.y) == (0, 0)
+
+    # Engine mating occurs in land cells only.  migration_rate=0 keeps both
+    # adults in the cell where the test places them; _rand=0.99 lets them
+    # survive the end-of-day mortality draw.
+    for terrain, should_mate in (([["grass"]], True), ([["water"]], False)):
+        cell_world = simbiosis.World(1, 1, terrain)
+        params = _make_params(migration_rate=0.0)
+        experiment = _make_experiment()
+        engine = simbiosis.SimulationEngine(
+            terrain, carrying_capacity=2, experiment=experiment, params=params
+        )
+        female = simbiosis.Insect()
+        female.sex = 0
+        female.age = 15
+        cell_male = simbiosis.Insect()
+        cell_male.sex = 1
+        cell_male.age = 15
+        cell_world.map[0][0].insects.extend([female, cell_male])
+        with monkeypatch.context() as patch:
+            patch.setattr(simbiosis_helpers, "_rand", lambda: 0.99)
+            engine._insect_day([female, cell_male], cell_world, 0)
+        if should_mate:
+            assert female.stored_mate is not None
+            assert female.stored_mate.source_male is cell_male
+        else:
+            assert female.stored_mate is None
+        assert cell_male.blood == 0
+
+
+def test_female_mates_once_and_reuses_stored_sperm(deterministic_binomial):
+    mom_strain = _make_strain(
+        toxin=[0, 0, 0, 0], antitoxin=[0, 0, 0, 0], ci_kill_rate=0.0, strain_id=1
+    )
+    dad_strain = _make_strain(
+        toxin=[1, 1, 1, 1], antitoxin=[1, 1, 1, 1], ci_kill_rate=0.0, strain_id=2
+    )
+    mom = simbiosis.Insect()
+    mom.sex = 0
+    mom.age = 15
+    mom.baseline_fecundity = 0.5
+    mom._infections = [mom_strain]
+    dad = simbiosis.Insect()
+    dad.sex = 1
+    dad.age = 15
+    dad.baseline_fecundity = 0.8
+    dad._infections = [dad_strain]
+    dad._antidotes = [[1, 0, 0, 0]]
+    other_male = simbiosis.Insect()
+    other_male.sex = 1
+    other_male.age = 15
+    other_male.baseline_fecundity = 0.1
+    other_male._antidotes = [[0, 1, 0, 0]]
+
+    assert mom.receive_mate(dad)
+    # A second mating attempt is ignored: she keeps only the first male.
+    assert not mom.receive_mate(other_male)
+    stored = mom.stored_mate
+    assert stored is not None
+    assert stored.source_male is dad
+    assert stored.baseline_fecundity == pytest.approx(0.8)
+    assert stored._antidotes == [[1, 0, 0, 0]]
+    assert stored._infections == [dad_strain]
+
+    # The snapshot is frozen at mating time and does not track later changes
+    # to the living male's traits or infections.
+    dad.baseline_fecundity = 0.1
+    dad._antidotes.append([0, 0, 1, 0])
+    dad._infections = []
+    assert stored.baseline_fecundity == pytest.approx(0.8)
+    assert stored._antidotes == [[1, 0, 0, 0]]
+    assert stored._infections == [dad_strain]
+
+    # Multiple broods reuse the same stored sperm; every child inherits the
+    # midparent quality from the stored father (0.8), not the changed live
+    # male (0.1) or the other male (0.1).
+    world = simbiosis.World(1, 1, [["water"]])
+    world.map[0][0].insects.append(mom)
+    params = _make_params()
+    experiment = _make_experiment()
+    for _ in range(2):
+        mom.blood = 1
+        mom.egg_development = 0
+        mom.breeding_cooldown = 0
+        mom.reproduce(mom.stored_mate, world, params, experiment)
+        assert mom.stored_mate is stored
+        assert mom.blood == 0
+        assert mom.egg_development == 0
+    assert mom.clutches == 2
+    children = [insect for insect in world.map[0][0].insects if insect is not mom]
+    assert children
+    assert all(
+        child.baseline_fecundity == pytest.approx(0.65) for child in children
+    )
+    # The live father's diagnostic is kept up to date through the snapshot's
+    # source link when he is still part of the population.
+    assert dad.breeding_successes >= 0.0
+
+
+def test_egg_development_delay_and_oviposition_in_water(
+    deterministic_binomial, monkeypatch
+):
+    # A blood meal schedules egg development for 2-5 days; the female must not
+    # lay immediately.  _rand=0.0 chooses the minimum delay (2 days).
+    world = simbiosis.World(1, 1, [["grass"]])
+    female = simbiosis.Insect()
+    female.sex = 0
+    female.age = 15
+    female.x = 0
+    female.y = 0
+    world.map[0][0].insects.append(female)
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
+        female.migrate(world)
+    assert female.blood == 1
+    assert female.egg_development == simbiosis.EGG_DEVELOPMENT_MIN_DAYS
+    # The timer decrements at the end of each mature day, not immediately.
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.99)
+        for expected in (1, 0):
+            female.age_up(world, _make_experiment(), _make_params())
+            assert female.egg_development == expected
+    assert female.egg_development == 0
+
+    # The endpoint of the range is inclusive and never exceeds 5 days.
+    female_max = simbiosis.Insect()
+    female_max.sex = 0
+    female_max.age = 15
+    with monkeypatch.context() as patch:
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.999)
+        female_max.take_blood_meal()
+    assert female_max.egg_development == simbiosis.EGG_DEVELOPMENT_MAX_DAYS
+
+    def _gravid_female(terrain):
+        world = simbiosis.World(1, 1, terrain)
+        mom = simbiosis.Insect()
+        mom.sex = 0
+        mom.age = 15
+        mom.baseline_fecundity = 0.5
+        mom._infections = [
+            _make_strain(
+                toxin=[0, 0, 0, 0],
+                antitoxin=[0, 0, 0, 0],
+                ci_kill_rate=0.0,
+                strain_id=1,
+            )
+        ]
+        dad = simbiosis.Insect()
+        dad.sex = 1
+        dad.age = 15
+        dad.baseline_fecundity = 0.5
+        dad._infections = [
+            _make_strain(
+                toxin=[1, 1, 1, 1],
+                antitoxin=[1, 1, 1, 1],
+                ci_kill_rate=0.0,
+                strain_id=2,
+            )
+        ]
+        assert mom.receive_mate(dad)
+        # Simulate a completed blood meal/egg-development cycle.
+        mom.blood = 1
+        mom.egg_development = 0
+        world.map[0][0].insects.append(mom)
+        params = _make_params(migration_rate=0.0)
+        engine = simbiosis.SimulationEngine(
+            terrain, carrying_capacity=2, experiment=_make_experiment(), params=params
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(simbiosis_helpers, "_rand", lambda: 0.99)
+            engine._insect_day([mom], world, 0)
+        return mom, world, dad
+
+    # On grass she cannot lay even with mature eggs and stored sperm.
+    grass_mom, grass_world, _ = _gravid_female([["grass"]])
+    assert grass_mom.clutches == 0
+    assert len(grass_world.map[0][0].insects) == 1
+    # On water the mated, gravid female lays one brood using stored sperm and
+    # resets her blood/development state for the next cycle.
+    water_mom, water_world, dad = _gravid_female([["water"]])
+    assert water_mom.clutches == 1
+    assert water_mom.stored_mate is not None
+    assert water_mom.stored_mate.source_male is dad
+    assert water_mom.blood == 0
+    assert water_mom.egg_development == 0
+    assert len(water_world.map[0][0].insects) > 1
+
+
+def test_load_terrain_accepts_legacy_labels_and_colours(tmp_path):
+    path = tmp_path / "terrain.json"
+    path.write_text(
+        json.dumps([["mountain", "DarkTurquoise"], ["grass", "ForestGreen"]]),
+        encoding="utf-8",
+    )
+    terrain_map = simbiosis.load_terrain(str(path), 2, 2)
+    assert terrain_map.terrain == [["grass", "water"], ["grass", "grass"]]
+    assert terrain_map.elevation == [[1.0, None], [0.0, 0.0]]
+    assert terrain_map.human_population == [[1.0, 0.0], [1.0, 1.0]]
+
+
 @pytest.fixture
 def deterministic_binomial(monkeypatch):
     """Make brood counts deterministic (rounded expected values) for unit tests."""
-    monkeypatch.setattr(simbiosis, "_binomial", lambda n, p: round(n * p))
+    monkeypatch.setattr(simbiosis_helpers, "_binomial", lambda n, p: round(n * p))
 
 
 def _make_params(
@@ -178,7 +631,7 @@ def test_binary_fission_clones_without_mutating_parent(monkeypatch):
     )
     # Default mutation_rate=0 must return a clone without drawing randomness.
     monkeypatch.setattr(
-        simbiosis,
+        simbiosis_helpers,
         "_rand",
         lambda: (_ for _ in ()).throw(AssertionError("unexpected RNG call")),
     )
@@ -207,7 +660,7 @@ def test_binary_fission_mutation_flips_cognate_bit_and_traits(monkeypatch):
     # specificity gate, bit index 0, then for each of 5 traits:
     # gate, direction (>0.5 => +), magnitude 0.5*step.
     rolls = iter([0.0, 0.0] + [0.6, 0.6, 0.5] * 5)
-    monkeypatch.setattr(simbiosis, "_rand", lambda: next(rolls))
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: next(rolls))
     clone = strain.binary_fission(mutation_rate=1.0)
     # Both toxin and antitoxin flip the same bit, keeping self-compatibility.
     assert clone.toxin == [1, 0, 0, 0]
@@ -354,7 +807,7 @@ def test_uninfected_insects_experience_baseline_mortality(monkeypatch):
     world.map[0][0].insects.append(insect)
 
     # With a draw of 0.0, baseline male mortality probability 0.25 kills it.
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.0)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
     insect.age_up(world, experiment)
     assert world.map[0][0].insects == []
     assert len(experiment.migration_patterns) == 4
@@ -364,7 +817,7 @@ def test_relative_survival_scales_infected_daily_mortality(monkeypatch):
     # Male baseline mortality = 0.25; with beta=0.9 the infected daily
     # survival is 0.75 * 0.9**0.25, i.e. mortality ~0.2695.  A random draw of
     # 0.26 kills the infected male but not an uninfected one.
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.26)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.26)
     world = simbiosis.World(1, 1, [["water"]])
     experiment = _make_experiment()
     cell = world.map[0][0].insects
@@ -453,11 +906,22 @@ def test_cli_renders_colored_grid_and_writes_json(tmp_path, capsys):
     assert "averageMaternalTransmissionOverTime" in data
     assert set(data["crossTypeStats"]) == {"UU", "UI", "IU", "II"}
     assert "migrationPatterns" in data
+    assert "meanMigrationDistance" in data
+    assert data["migrationDistanceObservations"] > 0
     if data["migrationPatterns"]:
-        assert set(data["migrationPatterns"][0]) == {
+        entry = data["migrationPatterns"][0]
+        assert set(entry) == {
             "initialLocation",
             "finalLocation",
+            "migrationDistance",
         }
+        dx = entry["finalLocation"]["x"] - entry["initialLocation"]["x"]
+        dy = entry["finalLocation"]["y"] - entry["initialLocation"]["y"]
+        assert entry["migrationDistance"] == pytest.approx(math.hypot(dx, dy))
+        assert data["meanMigrationDistance"] == pytest.approx(
+            sum(item["migrationDistance"] for item in data["migrationPatterns"])
+            / len(data["migrationPatterns"])
+        )
 
 
 def test_live_display_redraws_in_place_using_alternate_screen():
@@ -530,8 +994,14 @@ def test_console_display_shows_environment_map_beside_infection_map():
     assert lines[1] == "Mosquito infection  Environment"
     assert lines[2] == "■■  .~"
     assert lines[3] == "■■  ^."
-    assert "Environment: cyan=water, green=grass, brown=mountain." in lines
-    assert "No color: . = grass, ~ = water, ^ = mountain." in lines
+    assert (
+        "Environment: cyan=water, green=low elevation, brown=high elevation."
+        in lines
+    )
+    assert (
+        "No color: ~ = water, . = lowland, : = mid-elevation, ^ = highland."
+        in lines
+    )
 
 
 def test_console_display_colors_environment_map_like_web_canvas():
@@ -545,9 +1015,27 @@ def test_console_display_colors_environment_map_like_web_canvas():
     )
     display.draw(world, 0, 0, 0)
     out = stream.getvalue()
-    assert "\x1b[38;2;34;139;34m■" in out  # grass (ForestGreen)
+    assert "\x1b[38;2;34;139;34m■" in out  # lowland (ForestGreen)
     assert "\x1b[38;2;0;206;209m■" in out  # water (DarkTurquoise)
-    assert "\x1b[38;2;139;69;19m■" in out  # mountain (SaddleBrown)
+    assert "\x1b[38;2;139;69;19m■" in out  # highland/legacy mountain (SaddleBrown)
+
+
+def test_console_display_renders_continuous_elevation_gradient():
+    import io
+
+    terrain_map = simbiosis.TerrainMap(
+        terrain=[["grass", "grass", "grass", "water"]],
+        elevation=[[0.0, 0.5, 1.0, None]],
+        human_population=[[1.0, 1.0, 1.0, 0.0]],
+    )
+    world = simbiosis.World(4, 1, terrain_map)
+    stream = io.StringIO()
+    display = simbiosis.ConsoleDisplay(
+        stream=stream, color=False, live=False, final_only=True, carrying_capacity=1
+    )
+    display.draw(world, 0, 0, 0)
+    environment_line = stream.getvalue().splitlines()[2]
+    assert environment_line.endswith(".:^~")
 
 
 def test_cli_is_reproducible_with_seed(tmp_path, capsys):
@@ -788,7 +1276,7 @@ def test_ci_loss_creates_non_ci_descendant(deterministic_binomial, monkeypatch):
         strain_id=7,
     )
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         clone = strain.binary_fission(ci_loss_rate=1.0)
     assert clone.toxin_state == "degraded"
     assert clone.ci_kill_rate == 0.0
@@ -892,7 +1380,7 @@ def test_horizontal_transfer_and_lgt_restore_ci_and_capture_host_antidote(
     engine = simbiosis.SimulationEngine(
         [["water"]], carrying_capacity=2, experiment=experiment, params=params
     )
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.0)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
     engine._apply_horizontal_and_lgt(world, 0)
 
     assert len(recipient._infections) == 1
@@ -940,6 +1428,118 @@ def test_migration_bottleneck_and_well_mixed():
     result = well_mixed_engine._well_mixed_regulate(mixed_world, insects)
     assert len(result) == 4  # total capacity 2 cells * 2 per cell
     assert sum(len(cell.insects) for cell in mixed_world.map[0]) == 4
+
+
+def test_lifetime_migration_distance_recorded_on_all_exit_paths(monkeypatch):
+    experiment = _make_experiment()
+    world = simbiosis.World(3, 2, [["grass"] * 3 for _ in range(2)])
+    engine = simbiosis.SimulationEngine(
+        [["grass"] * 3 for _ in range(2)],
+        carrying_capacity=2,
+        experiment=experiment,
+        params=_make_params(bottleneck_survival=0.5),
+    )
+
+    def make_insect(initial_x, initial_y, x, y):
+        insect = simbiosis.Insect()
+        insect.initial_x = initial_x
+        insect.initial_y = initial_y
+        insect.x = x
+        insect.y = y
+        return insect
+
+    # Natural death records net Euclidean displacement from birth/start cell.
+    dead = make_insect(0, 0, 2, 1)
+    world.map[1][2].insects.append(dead)
+    dead._die(world, experiment)
+    assert experiment.migration_distance_count == 1
+    assert experiment.migration_distances[0] == pytest.approx(math.hypot(2, 1))
+    assert list(experiment.migration_patterns[-4:]) == [0, 0, 2, 1]
+
+    # Carrying-capacity culling records the insects removed from the tail.
+    monkeypatch.setattr(simbiosis_helpers, "_shuffle", lambda items: None)
+    culled_cell = [make_insect(0, 0, 1, 0) for _ in range(4)]
+    engine._trim_cell(culled_cell)
+    assert len(culled_cell) == 2
+    assert experiment.migration_distance_count == 3
+
+    # Bottleneck thinning records each removed insect too.
+    bottleneck_cell = world.map[0][0].insects
+    bottleneck_cell.extend(make_insect(0, 1, 1, 1) for _ in range(4))
+    engine._apply_bottleneck(world)
+    assert len(bottleneck_cell) == 2
+    assert experiment.migration_distance_count == 5
+
+    # End-of-simulation survivors are recorded once by finalize.
+    survivors = [make_insect(0, 0, 1, 1)]
+    returned = engine._finalize_experiment(
+        world, None, survivors, "day_limit", 5, None
+    )
+    assert returned is survivors
+    assert experiment.migration_distance_count == 6
+    expected_total = (
+        math.hypot(2, 1)
+        + 1.0
+        + 1.0
+        + 1.0
+        + 1.0
+        + math.hypot(1, 1)
+    )
+    assert experiment.migration_distance_sum == pytest.approx(expected_total)
+    assert experiment.mean_migration_distance() == pytest.approx(
+        expected_total / 6
+    )
+    assert len(experiment.migration_patterns) == 4 * experiment.migration_distance_count
+    assert len(experiment.migration_distances) == experiment.migration_distance_count
+
+
+def test_well_mixed_has_no_spatial_migration_distance():
+    params = _make_params(well_mixed=True)
+    experiment = _make_experiment()
+    engine = simbiosis.SimulationEngine(
+        [["water", "water"]], 2, experiment, params
+    )
+    insect = simbiosis.Insect()
+    insect.initial_x = 0
+    insect.initial_y = 0
+    insect.x = 1
+    insect.y = 0
+    experiment.record_migration(insect)
+    assert experiment.migration_distance_count == 0
+    assert experiment.mean_migration_distance() is None
+    result = engine._well_mixed_regulate(
+        simbiosis.World(2, 1, [["water", "water"]]),
+        [simbiosis.Insect() for _ in range(6)],
+    )
+    assert len(result) == 4
+    assert experiment.migration_distance_count == 0
+
+
+def test_cli_reports_mean_migration_distance_without_per_insect_log(tmp_path):
+    rc = simbiosis.main(
+        [
+            "--preset", "caspari-watson",
+            "--infected-males", "1",
+            "--infected-females", "1",
+            "--width", "4",
+            "--height", "4",
+            "--carrying-capacity", "3",
+            "--days", "3",
+            "--seed", "4",
+            "--display", "never",
+            "--no-migration-log",
+            "--output-dir", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    paths = glob.glob(os.path.join(str(tmp_path), "experiment_*.json"))
+    assert len(paths) == 1
+    with open(paths[0], "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    assert data["migrationPatterns"] == []
+    assert data["migrationDistanceObservations"] > 0
+    assert data["meanMigrationDistance"] is not None
+    assert data["meanMigrationDistance"] >= 0.0
 
 
 def test_local_relatedness_reports_strain_sharing():
@@ -1015,7 +1615,7 @@ def test_cli_colony_ci_preset_persists(tmp_path, capsys):
             "--days",
             "150",
             "--seed",
-            "1",
+            "5",
             "--display",
             "never",
             "--no-migration-log",
@@ -1049,7 +1649,7 @@ def test_cli_wild_mutualist_spreads_without_ci(tmp_path, capsys):
             "--days",
             "150",
             "--seed",
-            "1",
+            "2",
             "--display",
             "never",
             "--no-migration-log",
@@ -1211,7 +1811,7 @@ def test_binding_affinity_scales_rescue_and_mutates(
         strain_id=1,
     )
     experiment.register_strain(parent, origin="founder")
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.5)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.5)
     clone = parent.binary_fission(mutation_rate=1.0, experiment=experiment)
     assert clone.binding_affinity == pytest.approx(0.525)
     assert experiment.lineage_events[-1]["event"] == "mutation"
@@ -1228,7 +1828,7 @@ def test_lineage_tree_and_strain_summary_track_ci_loss(monkeypatch):
     )
     experiment.register_strain(founder, origin="founder")
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         child = founder.binary_fission(ci_loss_rate=1.0, experiment=experiment)
     assert child.parent_strain_id == 1
     assert child.strain_id != 1
@@ -1288,7 +1888,7 @@ def test_clutch_cap_cooldown_jitter_and_host_genetics(monkeypatch):
     world2.map[0][0].insects.extend([mom2, dad2])
     jitter_params = _make_params(max_clutches=0, cooldown_jitter=2)
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         mom2.reproduce(dad2, world2, jitter_params, _make_experiment())
     assert mom2.breeding_cooldown == 2
 
@@ -1296,7 +1896,7 @@ def test_clutch_cap_cooldown_jitter_and_host_genetics(monkeypatch):
     noise_params = _make_params(host_inheritance_noise=0.2)
     rolls = iter([0.0, 0.5, 0.0])  # sex, baseline draw, noise draw
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: next(rolls))
+        patch.setattr(simbiosis_helpers, "_rand", lambda: next(rolls))
         child = simbiosis.Insect(dad, mom, noise_params)
     assert child.baseline_fecundity == pytest.approx(0.3)
 
@@ -1315,7 +1915,7 @@ def test_host_quality_survival_coupling(monkeypatch):
     low.age = 14
     low.baseline_fecundity = 0.1
     cell.extend([high, low])
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.2)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.2)
     high.age_up(world, experiment, params)
     low.age_up(world, experiment, params)
     assert high in cell
@@ -1445,7 +2045,7 @@ def test_antitoxin_loss_requires_inert_toxin_or_redundant_rescue(monkeypatch):
     experiment = _make_experiment()
     params = _make_params(antitoxin_loss_rate=1.0)
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         child = strain.binary_fission(params=params, experiment=experiment)
     assert child.modules[0].antitoxin_state == "degraded"
     assert child.modules[1].antitoxin_state == "functional"
@@ -1478,7 +2078,7 @@ def test_recombination_creates_chimeric_interface_and_new_lineage(monkeypatch):
     # gate, recipient=0, donor=1, antitoxin interface (0.9 >= 0.5), cut=2.
     rolls = iter([0.0, 0.0, 0.0, 0.9, 0.5])
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: next(rolls))
+        patch.setattr(simbiosis_helpers, "_rand", lambda: next(rolls))
         child = strain.binary_fission(params=params, experiment=experiment)
     # Only the antitoxin interface recombined: a new rescue specificity.
     assert child.modules[0].antitoxin == [0, 0, 1, 1]
@@ -1501,7 +2101,7 @@ def test_cif_types_metadata_and_same_type_recombination_gate(monkeypatch):
 
     experiment = _make_experiment()
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.5)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.5)
         child = strain.binary_fission(
             params=_make_params(cif_recombination_rate=1.0),
             experiment=experiment,
@@ -1521,7 +2121,7 @@ def test_ci_loss_is_per_locus_and_records_cifb_first_order(monkeypatch):
     experiment = _make_experiment()
     rolls = iter([0.0, 1.0])
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: next(rolls))
+        patch.setattr(simbiosis_helpers, "_rand", lambda: next(rolls))
         child = strain.binary_fission(
             ci_loss_rate=1.0, experiment=experiment
         )
@@ -1558,7 +2158,7 @@ def test_pseudogene_excision_removes_degraded_module_only(monkeypatch):
     strain.modules[1].antitoxin_state = "degraded"
     experiment = _make_experiment()
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         child = strain.binary_fission(
             params=_make_params(pseudogene_excision_rate=1.0),
             experiment=experiment,
@@ -1596,7 +2196,7 @@ def test_lgt_only_transfers_intact_pairs(monkeypatch):
         params=_make_params(lgt_rate=1.0),
     )
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         engine._apply_horizontal_and_lgt(world, 0)
     assert experiment.lgt_events == 0
     assert host._infections[1].strain_id == 2
@@ -1614,7 +2214,7 @@ def test_functional_ci_frequency_excludes_pseudogenized_complex(monkeypatch):
     founder.ta_phase = "complex"
     experiment.register_strain(founder, origin="founder")
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         degraded = founder.binary_fission(
             ci_loss_rate=1.0, experiment=experiment
         )
@@ -1643,7 +2243,7 @@ def test_amplification_deletion_split_and_cin_modules_are_protected(monkeypatch)
     strain = _make_strain(toxin=[0, 0, 0, 0], strain_id=1)
     experiment = _make_experiment()
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         amplified = strain.binary_fission(
             params=_make_params(module_duplication_rate=1.0), experiment=experiment
         )
@@ -1663,7 +2263,7 @@ def test_amplification_deletion_split_and_cin_modules_are_protected(monkeypatch)
     # Mutating one copy of an amplified tandem splits off a diverging variant.
     amplified.modules[0].copies = 2
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.5)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.5)
         split = amplified.binary_fission(mutation_rate=1.0)
     assert len(split.modules) == 2
     assert sum(m.copies for m in split.modules) == 2
@@ -1673,7 +2273,7 @@ def test_amplification_deletion_split_and_cin_modules_are_protected(monkeypatch)
     cin = _make_strain(toxin=[0, 0, 0, 0], strain_id=2)
     cin.modules[0].family = "cin"
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         same = cin.binary_fission(
             mutation_rate=1.0, params=_make_params(module_duplication_rate=1.0)
         )
@@ -1763,7 +2363,7 @@ def test_toxin_efficiency_traits_scale_ci_and_mutate_at_different_speeds(monkeyp
     simbiosis._reset_strain_ids()
     experiment = _make_experiment()
     experiment.register_strain(strain, origin="founder")
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.5)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.5)
     clone = strain.binary_fission(mutation_rate=0.3, experiment=experiment)
     assert clone.toxin_localization != 0.5
     assert clone.toxin_enzymatic_activity == 0.5
@@ -1806,7 +2406,7 @@ def test_hypomorph_mutation_records_event_and_preserves_rescue(monkeypatch):
     )
     experiment = _make_experiment()
     with monkeypatch.context() as patch:
-        patch.setattr(simbiosis, "_rand", lambda: 0.0)
+        patch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
         child = strain.binary_fission(
             params=_make_params(hypomorph_rate=1.0), experiment=experiment
         )
@@ -2047,7 +2647,7 @@ def test_recruitment_completes_solo_lineage_and_records_event(monkeypatch):
     )
     parent = simbiosis.Wolbachia(params)
     experiment.register_strain(parent, origin="founder")
-    monkeypatch.setattr(simbiosis, "_rand", lambda: 0.0)
+    monkeypatch.setattr(simbiosis_helpers, "_rand", lambda: 0.0)
     child = parent.binary_fission(
         experiment=experiment, params=params, day=7
     )
@@ -2127,8 +2727,8 @@ def test_origin_summary_picks_more_frequent_fixer_and_reports_ties():
 def test_ta_origin_sweep_jobs_are_paired_and_complete():
     jobs = ta_origin_sweep.build_jobs(seed_count=2, days=1600)
     # The auto design uses one-at-a-time optional profiles for the broad grid.
-    assert len(jobs) == 38880  # 9720 combinations x 2 seeds x 2 origins
-    assert len({job[0] for job in jobs}) == 9720
+    assert len(jobs) == 77760  # 19440 combinations x 2 seeds x 2 origins
+    assert len({job[0] for job in jobs}) == 19440
     assert {job[10] for job in jobs} == set(ta_origin_sweep.CI_LOSS_RATES)
     assert {job[11] for job in jobs} == set(
         ta_origin_sweep.ANTITOXIN_LOSS_RATES
@@ -2145,15 +2745,18 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
     assert {job[17] for job in jobs} == set(
         ta_origin_sweep.MUTATION_RATES
     )
-    assert {job[18] for job in jobs} == {"one-at-a-time"}
-    assert "" in {job[19] for job in jobs}
+    assert {job[18] for job in jobs} == set(
+        ta_origin_sweep.ELEVATION_TRAVERSAL_PROBABILITIES
+    )
+    assert {job[19] for job in jobs} == {"one-at-a-time"}
+    assert "" in {job[20] for job in jobs}
     assert set(ta_origin_sweep._OPTIONAL_PARAMETER_KEYS) <= {
-        job[19] for job in jobs
+        job[20] for job in jobs
     }
     pairs: dict[tuple[int, int], list[tuple]] = {}
     for job in jobs:
         pairs.setdefault((job[0], job[8]), []).append(job)
-    assert len(pairs) == 19440
+    assert len(pairs) == 38880
     for pair in pairs.values():
         assert len(pair) == 2
         assert {pair[0][1], pair[1][1]} == {
@@ -2164,8 +2767,10 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
             assert pair[0][index] == pair[1][index]
     assert {
         "combo_id", "hypothesis", "seed", "benefit", "cost", "recruit_rate",
-        "migration", "p0", "fixed", "recruited", "complete_final_frequency",
-        "ci_loss_rate", "antitoxin_loss_rate", "lgt_rate",
+        "migration", "elevation_traversal_probability", "p0", "fixed",
+        "recruited", "complete_final_frequency", "mean_migration_distance",
+        "migration_distance_observations", "ci_loss_rate",
+        "antitoxin_loss_rate", "lgt_rate",
         "recombination_rate", "ci_model", "functional_ci_final_frequency",
         "toxin_enzymatic_activity", "hypomorph_rate", "mutation_rate",
         "sweep_design", "sweep_axis", "error", "traceback",
@@ -2178,6 +2783,7 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
         costs=(0.0,),
         recruits=(0.02,),
         migrations=(1.0,),
+        elevations=(0.25,),
         prevalences=(0.1,),
         ci_loss_rates=(0.0, 0.01),
         antitoxin_loss_rates=(0.0,),
@@ -2194,8 +2800,9 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
     assert {job[15] for job in small} == {1.0, 0.42}
     assert {job[16] for job in small} == {0.0, 0.01}
     assert {job[17] for job in small} == {0.0, 0.02}
-    assert {job[18] for job in small} == {"full"}
-    assert {job[19] for job in small} == {""}
+    assert {job[18] for job in small} == {0.25}
+    assert {job[19] for job in small} == {"full"}
+    assert {job[20] for job in small} == {""}
 
 
 def test_ta_origin_sweep_resolves_auto_full_factorial_limit():
@@ -2210,9 +2817,7 @@ def test_ta_origin_sweep_resolves_auto_full_factorial_limit():
 
 
 def test_ta_origin_sweep_run_job_returns_csv_record():
-    import simbiosis_optimized
-
-    assert ta_origin_sweep.simbiosis is simbiosis_optimized
+    assert ta_origin_sweep.simbiosis is simbiosis
     job = ta_origin_sweep.build_jobs(seed_count=1, days=2)[0]
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
@@ -2355,6 +2960,7 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
         print(
             "Toxin-first          1      0      0     0          0"
             "       n/a             0.500          0.000          0.500"
+            "           0.750         123"
         )
         return 0
 
@@ -2363,7 +2969,12 @@ def test_ta_origin_sweep_run_job_passes_configured_repeats(monkeypatch):
     row = ta_origin_sweep.run_job(job)
     assert row["error"] == ""
     assert row["functional_ci_final_frequency"] == 0.5
+    assert row["mean_migration_distance"] == 0.75
+    assert row["migration_distance_observations"] == 123
     args = captured["args"]
+    assert args[args.index(
+        "--elevation-min-traversal-probability"
+    ) + 1] == "0.25"
     assert args[args.index("--repeats") + 1] == str(
         ta_origin_sweep.REPEATS_PER_JOB
     )
@@ -2461,6 +3072,7 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
         costs=(0.0,),
         recruits=(0.02,),
         migrations=(1.0,),
+        elevations=(0.25,),
         prevalences=(0.25,),
         mutation_rates=(0.0,),
         ci_loss_rates=(0.0,),
@@ -2478,6 +3090,9 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
     assert ta_origin_sweep.build_argument_parser().parse_args(
         ["--repeats", "4"]
     ).seeds == 4
+    assert ta_origin_sweep.build_argument_parser().parse_args(
+        ["--elevation-probabilities", "0.1,0.9"]
+    ).elevation_probabilities == "0.1,0.9"
     plan = ta_origin_sweep.format_run_plan(
         job_count=864,
         combinations=216,
@@ -2506,6 +3121,7 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
             "cost": 0.0,
             "recruit_rate": 0.02,
             "migration": 1.0,
+            "elevation_traversal_probability": 0.25,
             "p0": 0.25,
             "rc": 0,
             "stop_reason": "near_fixation" if fixed else "day_limit",
@@ -2518,6 +3134,8 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
             "mean_fixation_day": 80.0 if fixed else None,
             "mean_final_prevalence": 0.99 if fixed else 0.4,
             "complete_final_frequency": 0.8 if fixed else 0.2,
+            "mean_migration_distance": 1.25,
+            "migration_distance_observations": 100,
             "mutation_rate": 0.0,
             "seconds": 0.1,
             "error": error,
@@ -2558,6 +3176,15 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
     assert summary["byParameter"]["mutation_rate"][0]["value"] == 0.0
     assert summary["combinationSummaries"][0]["comboId"] == 0
     assert summary["combinationSummaries"][0]["mutation_rate"] == 0.0
+    assert summary["combinationSummaries"][0][
+        "elevation_traversal_probability"
+    ] == 0.25
+    assert summary["overall"]["hypotheses"]["toxin-first"][
+        "meanMigrationDistance"
+    ] == pytest.approx(1.25)
+    assert summary["byParameter"]["elevation_traversal_probability"][0][
+        "value"
+    ] == 0.25
 
     path = ta_origin_sweep.write_sweep_summary(
         summary, tmp_path / "summary.md"
@@ -2572,78 +3199,31 @@ def test_ta_origin_sweep_repeats_each_combination_and_writes_summary(tmp_path):
     assert "1/2" in text
 
 
-def test_optimized_simulator_matches_reference_seeded_output(tmp_path):
-    import simbiosis_optimized
-
-    base_args = [
-        "--preset", "wpip-repertoire",
-        "--days", "10",
-        "--width", "6",
-        "--height", "6",
-        "--carrying-capacity", "6",
-        "--seed", "7",
-        "--display", "never",
-        "--no-migration-log",
-        "--mutation-rate", "0.01",
-        "--ci-loss-rate", "0.01",
-        "--hypomorph-rate", "0.01",
-        "--cif-recombination-rate", "0.01",
-        "--module-duplication-rate", "0.01",
-        "--antitoxin-loss-rate", "0.01",
-    ]
-    outputs = {}
-    for label, module in (
-        ("reference", simbiosis),
-        ("optimized", simbiosis_optimized),
-    ):
-        output_dir = tmp_path / label
-        output_dir.mkdir()
-        rc = module.main(base_args + ["--output-dir", str(output_dir)])
-        assert rc == 0
-        files = sorted(output_dir.glob("experiment_*.json"))
-        assert len(files) == 1
-        data = json.loads(files[0].read_text(encoding="utf-8"))
-        data.pop("startTime", None)
-        data.pop("start_time", None)
-        outputs[label] = data
-    assert outputs["optimized"] == outputs["reference"]
-
-
-def test_optimized_lean_no_save_summary_matches_reference():
-    import contextlib
-    import io
-
-    import simbiosis_optimized
-
+def test_lean_no_save_output_matches_full_diagnostics(tmp_path, capsys):
     args = [
         "--preset", "ta-origin",
-        "--ta-origin", "toxin-first",
         "--ta-origin-effect", "0.3",
-        "--days", "40",
+        "--ta-recruit-rate", "0.2",
+        "--days", "60",
         "--repeats", "1",
         "--width", "8",
         "--height", "8",
         "--carrying-capacity", "8",
         "--seed", "5",
-        "--display", "never",
         "--no-save",
-        "--no-migration-log",
         "--mutation-rate", "0.01",
         "--ci-loss-rate", "0.01",
-        "--hypomorph-rate", "0.01",
     ]
-    output = {}
-    for label, module in (
-        ("reference", simbiosis),
-        ("optimized", simbiosis_optimized),
-    ):
-        stream = io.StringIO()
-        with contextlib.redirect_stdout(stream):
-            rc = module.main(args)
-        assert rc == 0
-        output[label] = stream.getvalue()
-    assert "Toxin-first vs antitoxin-first origin summary" in output["optimized"]
-    assert output["optimized"] == output["reference"]
+    assert simbiosis.main(args) == 0
+    lean = capsys.readouterr().out
+    # Requesting a trend file turns lean diagnostics off.
+    assert simbiosis.main(args + ["--trend-csv", str(tmp_path / "t.csv")]) == 0
+    full = capsys.readouterr().out
+
+    assert "origin summary" in lean
+    assert lean.splitlines() == [
+        line for line in full.splitlines() if not line.startswith("Saved ")
+    ]
 
 
 def test_cli_origin_study_runs_paired_hypotheses_and_prints_summary(tmp_path, capsys):

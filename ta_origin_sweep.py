@@ -1,6 +1,6 @@
 """Parallel paired sweep for the Simbiosis toxin-first/antitoxin-first study.
 
-The driver runs ``simbiosis_optimized.py`` once per hypothesis and parameter combination,
+The driver runs ``simbiosis.py`` once per hypothesis and parameter combination,
 repeating every combination over multiple paired seeds (paired trials) with the
 same seed for both origins in each trial, and passing ``REPEATS_PER_JOB``
 repeats to each simbiosis job.  Its CSV output has one row per sweep job,
@@ -32,16 +32,21 @@ DEFAULT_SWEEP_DESIGN = "auto"
 AUTO_FULL_FACTORIAL_LIMIT = 20000
 sys.path.insert(0, str(ROOT))
 
-import simbiosis_optimized as simbiosis  # noqa: E402
+import simbiosis  # noqa: E402
 
 # Default core sweep: 4 benefits x 3 costs x 3 mutation rates x
-# 3 recruitment rates x 3 migration rates x 2 initial prevalences
-# = 648 combinations.
+# 3 recruitment rates x 3 migration rates x 2 elevation probabilities x
+# 2 initial prevalences = 1,296 combinations.
 BENEFITS = (0.05, 0.15, 0.30, 0.45)
 COSTS = (0.0, 0.05, 0.10)
 MUTATION_RATES = (0.0, 0.001, 0.01)
 RECRUIT_RATES = (0.005, 0.02, 0.05)
 MIGRATION_RATES = (0.15, 0.5, 1.0)
+# Probability of entering maximum-elevation land.  Two levels keep the core
+# grid manageable: the historical 0.25 barrier and a moderately weaker 0.5
+# barrier (0 would make maximum-elevation cells impassable and 1 removes the
+# elevation effect entirely).
+ELEVATION_TRAVERSAL_PROBABILITIES = (0.25, 0.5)
 PREVALENCES = (0.05, 0.25)
 # CI-gene turnover axes (Martinez et al. 2020; Driscoll et al. 2020).
 # Presets use ci_loss 1e-4..5e-4 per birth, antitoxin loss 1e-3 per birth
@@ -74,6 +79,7 @@ CSV_FIELDS = (
     "cost",
     "recruit_rate",
     "migration",
+    "elevation_traversal_probability",
     "p0",
     "rc",
     "stop_reason",
@@ -97,6 +103,8 @@ CSV_FIELDS = (
     "sweep_design",
     "sweep_axis",
     "functional_ci_final_frequency",
+    "mean_migration_distance",
+    "migration_distance_observations",
     "seconds",
     "error",
     "traceback",
@@ -106,6 +114,7 @@ PARAMETER_DIMENSIONS = (
     ("cost", "Cost"),
     ("recruit_rate", "Recruitment rate"),
     ("migration", "Migration rate"),
+    ("elevation_traversal_probability", "Elevation traversal probability"),
     ("p0", "Initial prevalence"),
     ("ci_loss_rate", "CI loss rate"),
     ("antitoxin_loss_rate", "Antitoxin loss rate"),
@@ -152,6 +161,7 @@ def _full_factorial_combinations(
     costs: tuple[float, ...],
     recruits: tuple[float, ...],
     migrations: tuple[float, ...],
+    elevations: tuple[float, ...],
     prevalences: tuple[float, ...],
     ci_loss_rates: tuple[float, ...],
     antitoxin_loss_rates: tuple[float, ...],
@@ -167,6 +177,7 @@ def _full_factorial_combinations(
         costs,
         recruits,
         migrations,
+        elevations,
         prevalences,
         ci_loss_rates,
         antitoxin_loss_rates,
@@ -232,6 +243,7 @@ def _iter_parameter_combinations(
     costs: tuple[float, ...],
     recruits: tuple[float, ...],
     migrations: tuple[float, ...],
+    elevations: tuple[float, ...],
     prevalences: tuple[float, ...],
     ci_loss_rates: tuple[float, ...],
     antitoxin_loss_rates: tuple[float, ...],
@@ -249,6 +261,7 @@ def _iter_parameter_combinations(
             costs,
             recruits,
             migrations,
+            elevations,
             prevalences,
             ci_loss_rates,
             antitoxin_loss_rates,
@@ -276,6 +289,7 @@ def _iter_parameter_combinations(
         cost,
         recruit,
         migration,
+        elevation,
         p0,
         (profile, sweep_axis),
         mutation_rate,
@@ -284,6 +298,7 @@ def _iter_parameter_combinations(
         costs,
         recruits,
         migrations,
+        elevations,
         prevalences,
         profiles,
         mutation_rates,
@@ -293,6 +308,7 @@ def _iter_parameter_combinations(
             cost,
             recruit,
             migration,
+            elevation,
             p0,
             profile[0],
             profile[1],
@@ -312,6 +328,7 @@ def build_jobs(
     costs: tuple[float, ...] = COSTS,
     recruits: tuple[float, ...] = RECRUIT_RATES,
     migrations: tuple[float, ...] = MIGRATION_RATES,
+    elevations: tuple[float, ...] = ELEVATION_TRAVERSAL_PROBABILITIES,
     prevalences: tuple[float, ...] = PREVALENCES,
     ci_loss_rates: tuple[float, ...] = CI_LOSS_RATES,
     antitoxin_loss_rates: tuple[float, ...] = ANTITOXIN_LOSS_RATES,
@@ -338,6 +355,7 @@ def build_jobs(
         costs,
         recruits,
         migrations,
+        elevations,
         prevalences,
         ci_loss_rates,
         antitoxin_loss_rates,
@@ -356,6 +374,7 @@ def build_jobs(
         costs,
         recruits,
         migrations,
+        elevations,
         prevalences,
         ci_loss_rates,
         antitoxin_loss_rates,
@@ -373,6 +392,7 @@ def build_jobs(
             cost,
             recruit,
             migration,
+            elevation,
             p0,
             ci_loss_rate,
             antitoxin_loss_rate,
@@ -406,6 +426,7 @@ def build_jobs(
                         toxin_enzymatic_activity,
                         hypomorph_rate,
                         mutation_rate,
+                        elevation,
                         resolved_design,
                         sweep_axis,
                     )
@@ -435,6 +456,7 @@ def run_job(job: tuple) -> dict:
         toxin_enzymatic_activity,
         hypomorph_rate,
         mutation_rate,
+        elevation_traversal_probability,
         sweep_design,
         sweep_axis,
     ) = job
@@ -448,6 +470,9 @@ def run_job(job: tuple) -> dict:
         "--mutation-rate", str(mutation_rate),
         "--ta-recruit-rate", str(recruit),
         "--migration-rate", str(migration),
+        "--elevation-min-traversal-probability", str(
+            elevation_traversal_probability
+        ),
         "--infected-males", str(p0),
         "--infected-females", str(p0),
         "--ci-loss-rate", str(ci_loss_rate),
@@ -467,7 +492,9 @@ def run_job(job: tuple) -> dict:
     base = {
         "combo_id": combo_id, "hypothesis": hypothesis, "seed": seed,
         "seed_index": seed_index, "benefit": z, "cost": cost,
-        "recruit_rate": recruit, "migration": migration, "p0": p0,
+        "recruit_rate": recruit, "migration": migration,
+        "elevation_traversal_probability": elevation_traversal_probability,
+        "p0": p0,
         "ci_loss_rate": ci_loss_rate,
         "antitoxin_loss_rate": antitoxin_loss_rate,
         "lgt_rate": lgt_rate,
@@ -506,7 +533,7 @@ def run_job(job: tuple) -> dict:
     )
     summary = re.search(
         rf"^{display_name}\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
-        r"(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$",
+        r"(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$",
         text,
         re.MULTILINE,
     )
@@ -521,6 +548,8 @@ def run_job(job: tuple) -> dict:
     mean_prev = summary.group(7)
     complete_freq = summary.group(8)
     functional_ci_freq = summary.group(9)
+    mean_migration_distance = summary.group(10)
+    migration_distance_observations = int(summary.group(11))
     return {
         **base,
         "rc": rc,
@@ -545,6 +574,12 @@ def run_job(job: tuple) -> dict:
             if functional_ci_freq == "n/a"
             else float(functional_ci_freq)
         ),
+        "mean_migration_distance": (
+            None
+            if mean_migration_distance == "n/a"
+            else float(mean_migration_distance)
+        ),
+        "migration_distance_observations": migration_distance_observations,
         "seconds": elapsed,
         "error": "",
         "traceback": "",
@@ -588,6 +623,12 @@ def _row_to_origin_record(row: dict) -> dict:
     functional_ci_frequency = _as_float(
         row.get("functional_ci_final_frequency")
     )
+    mean_migration_distance = _as_float(
+        row.get("mean_migration_distance")
+    )
+    migration_distance_observations = _as_int(
+        row.get("migration_distance_observations"), 0
+    )
     return {
         "hypothesis": row.get("hypothesis"),
         "effect": _as_float(row.get("benefit"), 0.0),
@@ -609,6 +650,8 @@ def _row_to_origin_record(row: dict) -> dict:
             if functional_ci_frequency is None
             else functional_ci_frequency
         ),
+        "meanMigrationDistance": mean_migration_distance,
+        "migrationDistanceObservations": migration_distance_observations,
     }
 
 
@@ -701,6 +744,9 @@ def summarize_sweep_rows(rows: list[dict]) -> dict:
                 "cost": _as_float(first.get("cost")),
                 "recruit_rate": _as_float(first.get("recruit_rate")),
                 "migration": _as_float(first.get("migration")),
+                "elevation_traversal_probability": _as_float(
+                    first.get("elevation_traversal_probability")
+                ),
                 "p0": _as_float(first.get("p0")),
                 "ci_loss_rate": _as_float(first.get("ci_loss_rate"), 0.0),
                 "antitoxin_loss_rate": _as_float(
@@ -813,8 +859,8 @@ def format_sweep_summary(summary: dict) -> str:
         "| Origin | Runs | Fixed | Fixation rate (95% Wilson CI) | Exact | Near | "
         "Eradicated | Day limit | Recruited | Mean fixation day | "
         "Mean final prevalence | Mean complete frequency | "
-        "Mean functional CI frequency |",
-        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "Mean functional CI frequency | Mean migration distance |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, name in (
         ("toxin-first", "Toxin-first"),
@@ -829,7 +875,8 @@ def format_sweep_summary(summary: dict) -> str:
             f"{_fmt_value(stats['meanFixationDay'], 1)} | "
             f"{_fmt_value(stats['meanFinalPrevalence'])} | "
             f"{_fmt_value(stats['meanCompleteFinalFrequency'])} | "
-            f"{_fmt_value(stats.get('meanFunctionalCiFinalFrequency'))} |"
+            f"{_fmt_value(stats.get('meanFunctionalCiFinalFrequency'))} | "
+            f"{_fmt_value(stats.get('meanMigrationDistance'))} |"
         )
 
     paired = overall["paired"]
@@ -885,13 +932,14 @@ def format_sweep_summary(summary: dict) -> str:
                 "",
                 "## Per-combination results",
                 "",
-                "| Combo | Benefit | Cost | Recruit | Migration | p0 | "
+                "| Combo | Benefit | Cost | Recruit | Migration | "
+                "Elevation prob | p0 | "
                 "CI loss | Antitoxin loss | LGT | Recomb | CI model | "
                 "Enzyme | Hypomorph | Mutation | "
                 "Toxin fixed/runs | Antitoxin fixed/runs | Toxin-only | "
                 "Antitoxin-only | Both | Neither | Winner |",
                 "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-                "---: | ---: | --- | ---: | ---: | ---: | "
+                "---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | "
                 "---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
@@ -905,6 +953,7 @@ def format_sweep_summary(summary: dict) -> str:
                 f"{_fmt_param(entry['cost'])} | "
                 f"{_fmt_param(entry['recruit_rate'])} | "
                 f"{_fmt_param(entry['migration'])} | "
+                f"{_fmt_param(entry.get('elevation_traversal_probability'))} | "
                 f"{_fmt_param(entry['p0'])} | "
                 f"{_fmt_param(entry.get('ci_loss_rate'))} | "
                 f"{_fmt_param(entry.get('antitoxin_loss_rate'))} | "
@@ -970,10 +1019,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "Markdown summary. Each parameter combination is run for "
             "multiple paired seeds/trials, and each job is passed to "
             f"simbiosis.py with --repeats {REPEATS_PER_JOB}. The default "
-            "auto design uses one-at-a-time optional-axis profiles (9720 "
+            "auto design uses one-at-a-time optional-axis profiles (19440 "
             "combinations x 2 paired trials x 2 origins x 3 repeats per job "
-            "= 116640 simulations / 38880 jobs); pass --sweep-design full "
-            "for the exhaustive 1259712-combination joint factorial."
+            "= 233280 simulations / 77760 jobs); pass --sweep-design full "
+            "for the exhaustive 2519424-combination joint factorial."
         )
     )
     parser.add_argument(
@@ -1034,6 +1083,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--recruits", default=None)
     parser.add_argument("--migrations", default=None)
+    parser.add_argument(
+        "--elevation-probabilities",
+        default=None,
+        help=(
+            "Comma-separated --elevation-min-traversal-probability values "
+            "(default 0.25,0.5: historical barrier and moderately weaker "
+            "barrier)."
+        ),
+    )
     parser.add_argument("--prevalences", default=None)
     parser.add_argument(
         "--ci-loss-rates",
@@ -1141,6 +1199,9 @@ def main(argv: list[str] | None = None) -> int:
     mutation_values = floats(args.mutation_rates, MUTATION_RATES)
     recruit_values = floats(args.recruits, RECRUIT_RATES)
     migration_values = floats(args.migrations, MIGRATION_RATES)
+    elevation_values = floats(
+        args.elevation_probabilities, ELEVATION_TRAVERSAL_PROBABILITIES
+    )
     prevalence_values = floats(args.prevalences, PREVALENCES)
     ci_loss_values = floats(args.ci_loss_rates, CI_LOSS_RATES)
     antitoxin_loss_values = floats(
@@ -1160,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
         cost_values,
         recruit_values,
         migration_values,
+        elevation_values,
         prevalence_values,
         ci_loss_values,
         antitoxin_loss_values,
@@ -1181,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
         mutation_rates=mutation_values,
         recruits=recruit_values,
         migrations=migration_values,
+        elevations=elevation_values,
         prevalences=prevalence_values,
         ci_loss_rates=ci_loss_values,
         antitoxin_loss_rates=antitoxin_loss_values,
