@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = "ta_origin_sweep_results.csv"
-REPEATS_PER_JOB = 3
+REPEATS_PER_JOB = 1
 DEFAULT_MAX_TASKS_PER_CHILD = 1
 SWEEP_DESIGNS = ("auto", "full", "one-at-a-time")
 DEFAULT_SWEEP_DESIGN = "auto"
@@ -34,10 +34,10 @@ sys.path.insert(0, str(ROOT))
 
 import simbiosis  # noqa: E402
 
-# Default core sweep: 4 benefits x 3 costs x 3 mutation rates x
+# Default core sweep: 3 benefits x 3 costs x 3 mutation rates x
 # 3 recruitment rates x 3 migration rates x 2 elevation probabilities x
-# 2 initial prevalences = 1,296 combinations.
-BENEFITS = (0.05, 0.15, 0.30, 0.45)
+# 2 initial prevalences = 972 combinations.
+BENEFITS = (0.05, 0.15, 0.45)
 COSTS = (0.0, 0.05, 0.10)
 MUTATION_RATES = (0.0, 0.001, 0.01)
 RECRUIT_RATES = (0.005, 0.02, 0.05)
@@ -47,13 +47,14 @@ MIGRATION_RATES = (0.15, 0.5, 1.0)
 # barrier (0 would make maximum-elevation cells impassable and 1 removes the
 # elevation effect entirely).
 ELEVATION_TRAVERSAL_PROBABILITIES = (0.25, 0.5)
+# Initial prevalences for the sweep.
 PREVALENCES = (0.05, 0.25)
 # CI-gene turnover axes (Martinez et al. 2020; Driscoll et al. 2020).
 # Presets use ci_loss 1e-4..5e-4 per birth, antitoxin loss 1e-3 per birth
 # (only after toxin inactivation or with redundant rescue), recombination
 # 1e-3..2e-3 per birth and LGT 1e-3 per day.  Sweep neutral, literature-
 # calibrated and stronger stress values so threshold behaviour is visible.
-CI_LOSS_RATES = (0.0, 0.0001, 0.0005, 0.001)
+CI_LOSS_RATES = (0.0, 0.0001, 0.001)
 ANTITOXIN_LOSS_RATES = (0.0, 0.0005, 0.001)
 LGT_RATES = (0.0, 0.0005, 0.001)
 RECOMBINATION_RATES = (0.0, 0.001, 0.002)
@@ -1019,10 +1020,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "Markdown summary. Each parameter combination is run for "
             "multiple paired seeds/trials, and each job is passed to "
             f"simbiosis.py with --repeats {REPEATS_PER_JOB}. The default "
-            "auto design uses one-at-a-time optional-axis profiles (19440 "
-            "combinations x 2 paired trials x 2 origins x 3 repeats per job "
-            "= 233280 simulations / 77760 jobs); pass --sweep-design full "
-            "for the exhaustive 2519424-combination joint factorial."
+            "auto design uses one-at-a-time optional-axis profiles (13608 "
+            "combinations x 2 paired trials x 2 origins x 1 repeat per job "
+            "= 54432 simulations / 54432 jobs); pass --sweep-design full "
+            "for the exhaustive 1417176-combination joint factorial."
         )
     )
     parser.add_argument(
@@ -1098,7 +1099,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional comma-separated --ci-loss-rate values "
-            "(default 0,0.0001,0.0005,0.001; Martinez et al. 2020 cifB "
+            "(default 0,0.0001,0.001; Martinez et al. 2020 cifB "
             "pseudogenization)."
         ),
     )

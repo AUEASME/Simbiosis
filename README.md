@@ -547,13 +547,13 @@ Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; 
 
 ### Broad parameter sweep
 
-[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (3 by default) to the simulator, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
+[`ta_origin_sweep.py`](./ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (1 by default) to the simulator, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
 
-The mutation-off, all-optional-neutral baseline sweep reported below uses 216 parameter combinations: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds, three repeats per job and a 1600-day maximum (864 sweep jobs, 2592 simulations total). It is reproducible by also passing all optional values at neutral and pinning elevation to its historical value (see the example below).
+The mutation-off, all-optional-neutral baseline sweep reported below was run with the earlier four-benefit, three-repeats-per-job configuration: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds and a 1600-day maximum (216 parameter combinations, 864 sweep jobs, 2592 simulations total). To obtain those 216 combinations with the current script, pass `--benefits 0.05,0.15,0.30,0.45 --elevation-probabilities 0.25` plus the neutral optional values in the example below; with the current `REPEATS_PER_JOB = 1`, that grid runs 864 simulations instead of the historical 2592.
 
-The current default core grid has 1,296 combinations after adding mutation rate `{0, 0.001, 0.01}` and elevation traversal probability `{0.25, 0.5}`. The optional axes are now also multi-valued:
+The current default core grid has 972 combinations: benefit `{0.05, 0.15, 0.45}`, cost `{0, 0.05, 0.10}`, mutation rate `{0, 0.001, 0.01}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.5, 1.0}`, elevation traversal probability `{0.25, 0.5}` and initial prevalence `{0.05, 0.25}`. The optional axes are multi-valued:
 
-- CI toxin loss `{0, 0.0001, 0.0005, 0.001}` per birth;
+- CI toxin loss `{0, 0.0001, 0.001}` per birth;
 - conditional antitoxin loss `{0, 0.0005, 0.001}` per birth;
 - lateral gene transfer `{0, 0.0005, 0.001}` per day;
 - same-Type recombination `{0, 0.001, 0.002}` per birth;
@@ -561,7 +561,7 @@ The current default core grid has 1,296 combinations after adding mutation rate 
 - strain-level toxin enzymatic activity `{1.0, 0.4167, 0.0}` for wild type, the V875L-like hypomorph and a catalytically inactive toxin; and
 - hypomorph mutation rate `{0, 0.0005, 0.001}` per locus per birth.
 
-These ranges span neutral, preset/literature-calibrated values (for example Martinez et al.'s `1e-4`–`5e-4` CI-loss and `1e-3` turnover anchors, and Beckmann et al.'s ~2.4-fold V875L DUB-efficiency reduction) and stronger stress levels. A full joint factorial over all core and optional axes is 1,296 × 1,944 = 2,519,424 combinations (10,077,696 default jobs), so the default `--sweep-design auto` switches to a one-at-a-time optional-axis design when a full factorial exceeds 20,000 combinations: one neutral optional profile plus 14 single-axis deviations, giving 19,440 combinations, 77,760 jobs and 233,280 simulations. Use `--sweep-design full` explicitly for every joint optional interaction. A paired seed means both hypotheses receive the identical seed, terrain, resource map, initial population and non-origin parameters.
+These ranges span neutral, preset/literature-calibrated values (for example Martinez et al.'s `1e-4` CI-loss anchor and `1e-3` turnover rates, and Beckmann et al.'s ~2.4-fold V875L DUB-efficiency reduction) and stronger stress levels. A full joint factorial over all core and optional axes is 972 × 1,458 = 1,417,176 combinations (5,668,704 default jobs), so the default `--sweep-design auto` switches to a one-at-a-time optional-axis design when a full factorial exceeds 20,000 combinations: one neutral optional profile plus 13 single-axis deviations (14 profiles), giving 13,608 combinations, 54,432 jobs and 54,432 simulations. Use `--sweep-design full` explicitly for every joint optional interaction. A paired seed means both hypotheses receive the identical seed, terrain, resource map, initial population and non-origin parameters.
 
 | Origin          | Fixed / 432 | Fixation rate (95% Wilson CI) | Eradicated | Mean final prevalence |
 | --------------- | ----------: | ----------------------------: | ---------: | --------------------: |
@@ -593,14 +593,14 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 | `--sweep-design`               | `auto`                        | `auto` uses full factorial up to 20,000 combinations, otherwise one-at-a-time optional-axis profiles; `full` forces all joint combinations; `one-at-a-time` forces the reduced design. |
 | `--seeds` (alias `--repeats`)  | 2                             | Number of paired trials (distinct seeds) run for every parameter combination.                                                                                                          |
 | `--days`                       | 1600                          | Maximum days per simulation.                                                                                                                                                           |
-| `--benefits`                   | `0.05,0.15,0.30,0.45`         | Comma-separated benefit values.                                                                                                                                                        |
+| `--benefits`                   | `0.05,0.15,0.45`              | Comma-separated benefit values.                                                                                                                                                        |
 | `--costs`                      | `0,0.05,0.10`                 | Comma-separated cost values.                                                                                                                                                           |
 | `--mutation-rates`             | `0,0.001,0.01`                | Comma-separated per-trait per-birth `--mutation-rate` values.                                                                                                                          |
 | `--recruits`                   | `0.005,0.02,0.05`             | Comma-separated recruitment rates.                                                                                                                                                     |
 | `--migrations`                 | `0.15,0.5,1.0`                | Comma-separated migration rates.                                                                                                                                                       |
 | `--elevation-probabilities`    | `0.25,0.5`                    | Comma-separated `--elevation-min-traversal-probability` values for maximum-elevation land.                                                                                             |
 | `--prevalences`                | `0.05,0.25`                   | Comma-separated initial prevalence values.                                                                                                                                             |
-| `--ci-loss-rates`              | `0,0.0001,0.0005,0.001`       | Comma-separated `--ci-loss-rate` values spanning neutral, the preset `1e-4`–`5e-4` anchors and a stronger stress level (Martinez et al. 2020 cifB pseudogenization).                   |
+| `--ci-loss-rates`              | `0,0.0001,0.001`              | Comma-separated `--ci-loss-rate` values spanning neutral, the preset `1e-4` anchor and a stronger `1e-3` stress level (Martinez et al. 2020 cifB pseudogenization).                   |
 | `--antitoxin-loss-rates`       | `0,0.0005,0.001`              | Comma-separated conditional `--antitoxin-loss-rate` values after toxin inactivation or with redundant rescue.                                                                          |
 | `--lgt-rates`                  | `0,0.0005,0.001`              | Comma-separated intact-tandem `--lgt-rate` values per day.                                                                                                                             |
 | `--recombination-rates`        | `0,0.001,0.002`               | Comma-separated same-Type `--cif-recombination-rate` values.                                                                                                                           |
@@ -614,13 +614,14 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and simulator version reproduces the same data.
 
 ```powershell
-# Default auto grid: one-at-a-time optional profiles (19440 combinations / 77760 jobs / 233280 simulations)
+# Default auto grid: one-at-a-time optional profiles (13608 combinations / 54432 jobs / 54432 simulations)
 python ta_origin_sweep.py
 
-# Mutation-off, optional-neutral baseline sweep with one elevation level (216 combinations / 864 jobs)
-python ta_origin_sweep.py --elevation-probabilities 0.25 --mutation-rates 0 --ci-loss-rates 0 --antitoxin-loss-rates 0 --lgt-rates 0 --recombination-rates 0 --ci-models ta --toxin-enzymatic-activities 1.0 --hypomorph-rates 0
+# Mutation-off, optional-neutral baseline sweep with one elevation level and four benefits
+# (216 combinations / 864 jobs / 864 simulations with REPEATS_PER_JOB = 1)
+python ta_origin_sweep.py --benefits 0.05,0.15,0.30,0.45 --elevation-probabilities 0.25 --mutation-rates 0 --ci-loss-rates 0 --antitoxin-loss-rates 0 --lgt-rates 0 --recombination-rates 0 --ci-models ta --toxin-enzymatic-activities 1.0 --hypomorph-rates 0
 
-# Exhaustive joint optional factorial (2519424 combinations / 10077696 jobs); use with a scheduler/cluster
+# Exhaustive joint optional factorial (1417176 combinations / 5668704 jobs); use with a scheduler/cluster
 python ta_origin_sweep.py --sweep-design full
 
 # Choose parallelism, output location and three paired trials per combination

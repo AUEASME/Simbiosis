@@ -2727,8 +2727,8 @@ def test_origin_summary_picks_more_frequent_fixer_and_reports_ties():
 def test_ta_origin_sweep_jobs_are_paired_and_complete():
     jobs = ta_origin_sweep.build_jobs(seed_count=2, days=1600)
     # The auto design uses one-at-a-time optional profiles for the broad grid.
-    assert len(jobs) == 77760  # 19440 combinations x 2 seeds x 2 origins
-    assert len({job[0] for job in jobs}) == 19440
+    assert len(jobs) == 54432  # 13608 combinations x 2 seeds x 2 origins
+    assert len({job[0] for job in jobs}) == 13608
     assert {job[10] for job in jobs} == set(ta_origin_sweep.CI_LOSS_RATES)
     assert {job[11] for job in jobs} == set(
         ta_origin_sweep.ANTITOXIN_LOSS_RATES
@@ -2756,7 +2756,7 @@ def test_ta_origin_sweep_jobs_are_paired_and_complete():
     pairs: dict[tuple[int, int], list[tuple]] = {}
     for job in jobs:
         pairs.setdefault((job[0], job[8]), []).append(job)
-    assert len(pairs) == 38880
+    assert len(pairs) == 27216
     for pair in pairs.values():
         assert len(pair) == 2
         assert {pair[0][1], pair[1][1]} == {
