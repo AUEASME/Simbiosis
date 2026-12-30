@@ -521,6 +521,14 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not store migration patterns (saves memory on long runs).",
     )
+    parser.add_argument(
+        "--spatial-diagnostics",
+        action="store_true",
+        help=(
+            "Record per-day spatial population summaries and a final "
+            "cell-level map in the experiment JSON."
+        ),
+    )
     # Every scalar option is declared once in SCALAR_OPTIONS.
     for option in SCALAR_OPTIONS:
         flag = "--" + option.name.replace("_", "-")

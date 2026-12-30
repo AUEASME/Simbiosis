@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import simbiosis  # noqa: E402
 from simbiosis_core import helpers as simbiosis_helpers  # noqa: E402
-import ta_origin_sweep  # noqa: E402
-import ta_origin_sweep_summary  # noqa: E402
+from targeted_drivers import ta_origin_sweep  # noqa: E402
+import targeted_drivers.ta_origin_sweep_summary as ta_origin_sweep_summary  # noqa: E402
 
 
 def test_generate_terrain_uses_perlin_layers_and_target_water_fraction():
@@ -3327,6 +3327,428 @@ def test_cli_origin_study_runs_paired_hypotheses_and_prints_summary(tmp_path, ca
     assert data[0]["infectionRatio"][0] == pytest.approx(
         data[1]["infectionRatio"][0]
     )
+
+
+def test_ci_strength_cost_and_separate_lgt_controls():
+    from targeted_drivers import common
+
+    params = common.make_params(
+        {"ci_kill_rate": 0.9, "ci_rescue_rate": 1.0, "ci_model": "ta"}
+    )
+    cost_params = common.make_params(
+        {
+            "ci_kill_rate": 0.9,
+            "ci_rescue_rate": 1.0,
+            "ci_model": "ta",
+            "ci_strength_cost": 0.5,
+        }
+    )
+    world = simbiosis.World(
+        3, 3, [["grass", "grass", "grass"] for _ in range(3)]
+    )
+    cell = world.map[0][0]
+    simbiosis.random.seed(77)
+    plain_strain = simbiosis.Wolbachia(params)
+    simbiosis.random.seed(77)
+    costly_strain = simbiosis.Wolbachia(cost_params)
+    zero_cost_params = common.make_params(
+        {
+            "ci_kill_rate": 0.9,
+            "ci_rescue_rate": 1.0,
+            "ci_model": "ta",
+            "ci_strength_cost": 0.0,
+        }
+    )
+    simbiosis.random.seed(77)
+    zero_cost_strain = simbiosis.Wolbachia(zero_cost_params)
+    assert costly_strain.effective_relative_fecundity(cell, cost_params) < (
+        plain_strain.effective_relative_fecundity(cell, params)
+    )
+    assert zero_cost_strain.effective_relative_fecundity(
+        cell, zero_cost_params
+    ) == pytest.approx(
+        plain_strain.effective_relative_fecundity(cell, params)
+    )
+
+    base = {
+        "founder_strain_count": 2,
+        "ci_kill_rate": 0.9,
+        "ci_rescue_rate": 1.0,
+        "relative_fecundity": 1.0,
+        "maternal_transmission_rate": 0.99,
+        "relative_survival": 0.95,
+        "lock_key_bits": 8,
+        "secondary_strain_config": {
+            "ci_kill_rate": 0.75,
+            "relative_fecundity": 0.98,
+        },
+    }
+    capture_only, capture_metrics = common.run_simulation(
+        seed=42,
+        days=4,
+        width=5,
+        height=5,
+        carrying_capacity=6,
+        infected_male_fraction=1.0,
+        infected_female_fraction=1.0,
+        fixation_threshold=1.1,
+        parameter_overrides={
+            **base,
+            "lgt_rate": 0.0,
+            "host_antidote_capture_rate": 0.4,
+            "strain_module_transfer_rate": 0.0,
+        },
+    )
+    assert capture_metrics["host_antidote_capture_events"] > 0
+    assert capture_metrics["strain_module_transfer_events"] == 0
+    assert capture_metrics["lgt_events"] == (
+        capture_metrics["host_antidote_capture_events"]
+    )
+
+    transfer_only, transfer_metrics = common.run_simulation(
+        seed=43,
+        days=4,
+        width=5,
+        height=5,
+        carrying_capacity=6,
+        infected_male_fraction=1.0,
+        infected_female_fraction=1.0,
+        fixation_threshold=1.1,
+        parameter_overrides={
+            **base,
+            "lgt_rate": 0.0,
+            "host_antidote_capture_rate": 0.0,
+            "strain_module_transfer_rate": 0.4,
+        },
+    )
+    assert transfer_metrics["strain_module_transfer_events"] > 0
+    assert transfer_metrics["host_antidote_capture_events"] == 0
+    assert transfer_metrics["lgt_events"] == (
+        transfer_metrics["strain_module_transfer_events"]
+    )
+    # The transfer pathway creates a distinct recipient lineage.
+    assert len(transfer_only.strain_metadata) > len(
+        capture_only.strain_metadata
+    )
+
+
+def test_strain_seed_supports_scheduled_targeted_introductions():
+    from targeted_drivers import common
+
+    experiment, metrics = common.run_simulation(
+        seed=7,
+        days=6,
+        width=5,
+        height=5,
+        carrying_capacity=6,
+        infected_male_fraction=0.25,
+        infected_female_fraction=0.25,
+        fixation_threshold=1.1,
+        parameter_overrides={
+            "ci_kill_rate": 0.9,
+            "ci_rescue_rate": 1.0,
+            "relative_fecundity": 1.0,
+            "maternal_transmission_rate": 0.99,
+            "relative_survival": 0.95,
+            "lock_key_bits": 8,
+        },
+        strain_seeds=(
+            {
+                "name": "invader",
+                "day": 0,
+                "fraction": 0.1,
+                "target": "uninfected",
+                "overrides": {"ci_kill_rate": 0.4},
+            },
+            {
+                "name": "late",
+                "day": 3,
+                "count": 2,
+                "target": "any",
+                "overrides": {"ci_kill_rate": 0.2},
+            },
+        ),
+    )
+    events = {event["name"]: event for event in experiment.introduction_events}
+    assert set(events) == {"invader", "late"}
+    assert events["invader"]["day"] == 0
+    assert events["late"]["day"] == 3
+    assert events["invader"]["infected"] > 0
+    assert events["late"]["infected"] == 2
+    assert metrics["introduction_count"] == sum(
+        event["infected"] for event in experiment.introduction_events
+    )
+    metadata = {
+        value["origin"]: value for value in experiment.strain_metadata.values()
+    }
+    assert metadata["introduction:invader"]["ciKillRate"] == 0.4
+    assert metadata["introduction:late"]["ciKillRate"] == 0.2
+
+    for invalid_seed in (
+        {"name": "bad", "count": 1, "target": "weird"},
+        {"name": "bad", "count": 1, "fraction": 0.5},
+        {"name": "bad", "count": 1, "sex": "both", "day": -1},
+    ):
+        with pytest.raises(ValueError):
+            common.run_simulation(
+                seed=1,
+                days=1,
+                width=3,
+                height=3,
+                carrying_capacity=2,
+                strain_seeds=(invalid_seed,),
+            )
+
+
+def test_targeted_execute_jobs_reports_progress(capsys):
+    from targeted_drivers import common
+
+    rows = common.execute_jobs(
+        lambda job: {"job": job},
+        [1, 2],
+        workers=1,
+        progress_label="demo",
+    )
+    text = capsys.readouterr().out
+    assert rows == [{"job": 1}, {"job": 2}]
+    assert "demo: starting 2 job(s)" in text
+    assert "demo: 1/2 done" in text
+    assert "demo: 2/2 done" in text
+
+
+def test_q1_post_fixation_metrics_measure_change_from_fixation_day():
+    from targeted_drivers import ci_strength_evolution
+
+    at_fix, final, change, slope = (
+        ci_strength_evolution._post_fixation_change(
+            [0.60, 0.58, 0.55, 0.50], 1
+        )
+    )
+    assert at_fix == pytest.approx(0.58)
+    assert final == pytest.approx(0.50)
+    assert change == pytest.approx(-0.08)
+    assert slope == pytest.approx(-4.0)
+    assert ci_strength_evolution._post_fixation_change(
+        [0.60, 0.58], None
+    ) == (None, None, None, None)
+    assert ci_strength_evolution._post_fixation_change(
+        [0.60, 0.58], 5
+    ) == (None, None, None, None)
+
+
+def test_q1_driver_records_post_fixation_trajectory_metrics():
+    from targeted_drivers import ci_strength_evolution as q1
+
+    job = {
+        "combo_id": 0,
+        "seed": 7000,
+        "kill": 0.6,
+        "mutation": 0.01,
+        "p0": 0.75,
+        "cost": 0.2,
+        "migration": 1.0,
+        "max_clutches": 0,
+        "post_fixation_days": 100,
+        "overrides": {
+            "ci_kill_rate": 0.6,
+            "mutation_rate": 0.01,
+            "ci_strength_cost": 0.2,
+            "migration_rate": 1.0,
+            "post_fixation_days": 100,
+            "max_clutches": 0,
+        },
+        "days": 500,
+        "width": 6,
+        "height": 6,
+        "capacity": 6,
+    }
+    row = q1.run_job(job)
+    assert row["fixed"] == 1
+    assert row["fixation_reached_day"] is not None
+    assert row["post_fixation_observations"] > 0
+    assert row["ci_kill_mean_at_fixation"] is not None
+    assert row["ci_kill_mean_post_final"] is not None
+    assert row["ci_kill_mean_post_change"] is not None
+    assert row["ci_kill_p50_at_fixation"] is not None
+
+
+def test_evolutionary_and_spatial_diagnostics_are_opt_in_and_exported(tmp_path):
+    from targeted_drivers import common
+
+    experiment, metrics = common.run_simulation(
+        seed=9,
+        days=5,
+        width=4,
+        height=4,
+        carrying_capacity=4,
+        infected_male_fraction=0.3,
+        infected_female_fraction=0.3,
+        fixation_threshold=1.1,
+        spatial_diagnostics=True,
+        parameter_overrides={
+            "ci_kill_rate": 0.8,
+            "ci_rescue_rate": 1.0,
+            "relative_fecundity": 1.0,
+            "maternal_transmission_rate": 0.99,
+            "relative_survival": 0.95,
+            "max_clutches": 3,
+        },
+    )
+    assert len(experiment.spatial_history) == 6  # day 0 plus five days
+    assert experiment.spatial_history[0]["day"] == 0
+    assert experiment.spatial_history[-1]["day"] == 5
+    assert len(experiment.final_cell_state) == 4
+    assert all(len(row) == 4 for row in experiment.final_cell_state)
+    assert experiment.final_cell_state[0][0].keys() == {
+        "x", "y", "terrain", "population", "infected", "strainIds"
+    }
+    assert len(experiment.evolutionary_series["ciKillRateP50"]) == 5
+    for key in (
+        "effectiveCiKillRateP50",
+        "ciKillRateMean",
+        "effectiveCiKillRateMean",
+        "toxinActivityP50",
+        "metabolicCostP50",
+        "meanIntactModulesPerHost",
+        "meanDistinctSystemsPerHost",
+        "multiSystemHostFraction",
+        "meanHostAntidoteAlleles",
+        "multiAntidoteHostFraction",
+    ):
+        assert len(experiment.evolutionary_series[key]) == 5
+    assert metrics["census_final_spatial"] == experiment.spatial_history[-1][
+        "census"
+    ]
+    payload = experiment.to_json_dict()
+    for key in (
+        "evolutionarySeries",
+        "hostAntidoteCaptureEvents",
+        "strainModuleTransferEvents",
+        "introductionEvents",
+        "spatialDiagnostics",
+        "spatialHistory",
+        "finalCellState",
+    ):
+        assert key in payload
+    assert payload["spatialDiagnostics"] is True
+    assert len(payload["spatialHistory"]) == 6
+
+    default_experiment, _ = common.run_simulation(
+        seed=9,
+        days=2,
+        width=4,
+        height=4,
+        carrying_capacity=4,
+        fixation_threshold=1.1,
+    )
+    assert default_experiment.spatial_history == []
+    assert default_experiment.final_cell_state == []
+    assert default_experiment.to_json_dict()["spatialDiagnostics"] is False
+
+    rc = simbiosis.main(
+        [
+            "--preset", "caspari-watson",
+            "--width", "4",
+            "--height", "4",
+            "--carrying-capacity", "4",
+            "--days", "2",
+            "--repeats", "1",
+            "--seed", "4",
+            "--spatial-diagnostics",
+            "--no-color",
+            "--output-dir", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    files = sorted(glob.glob(str(tmp_path / "experiment_*.json")))
+    assert len(files) == 1
+    with open(files[0], "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    assert data["spatialDiagnostics"] is True
+    assert len(data["spatialHistory"]) > 0
+    assert len(data["finalCellState"]) == 4
+    assert data["evolutionarySeries"]["ciKillRateP50"]
+
+
+@pytest.mark.parametrize(
+    "module_name,expected_summary_sections",
+    [
+        (
+            "ci_strength_evolution",
+            (
+                "Mean late − early change",
+                "CI-strength change by fixation outcome",
+                "Runs with CI increase (%)",
+                "Post-fixation evolution (fixed runs only)",
+                "Mean post-fixation CI mean change",
+            ),
+        ),
+        (
+            "multi_system_repertoire",
+            (
+                "Mean distinct intact systems per host (final)",
+                "Runs with any multi-system host (%)",
+                "By starting toxin-antitoxin pairs",
+                "By starting module copy number",
+            ),
+        ),
+        (
+            "strain_replacement",
+            (
+                "Full replacement (%)",
+                "Final competition outcomes",
+                "Takeover: invader ≥95%, resident extinct",
+            ),
+        ),
+        (
+            "population_structure",
+            (
+                "Mean final census / carrying capacity (%)",
+                "Mean final occupied cells (%)",
+                "Mean minimum occupied cells",
+                "By CI kill rate",
+            ),
+        ),
+        (
+            "horizontal_transfer",
+            (
+                "Runs with host-antidote capture (%)",
+                "Runs with strain-module transfer (%)",
+                "Mean final effective CI P50",
+                "By LGT rate: transfer and capture activity",
+                "By LGT rate: CI and population consequences",
+            ),
+        ),
+    ],
+)
+def test_targeted_driver_smoke(module_name, expected_summary_sections, tmp_path):
+    import importlib
+
+    module = importlib.import_module(f"targeted_drivers.{module_name}")
+    csv_path = tmp_path / f"{module_name}.csv"
+    md_path = tmp_path / f"{module_name}.md"
+    rc = module.main(
+        [
+            "--limit", "1",
+            "--seeds", "1",
+            "--days", "3",
+            "--width", "4",
+            "--height", "4",
+            "--capacity", "4",
+            "--output", str(csv_path),
+            "--summary", str(md_path),
+        ]
+    )
+    assert rc == 0
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    assert rows[0]["sim_day"] != ""
+    summary_text = md_path.read_text(encoding="utf-8")
+    assert summary_text.startswith("# ")
+    for expected in expected_summary_sections:
+        assert expected in summary_text
+    assert "Complete numeric metric means" in summary_text
 
 
 if __name__ == "__main__":

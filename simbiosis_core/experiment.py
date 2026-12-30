@@ -59,9 +59,21 @@ class Experiment:
         "host_antidote_frequency_over_time",
         "local_relatedness_over_time",
         "female_census_over_time",
+        "evolutionary_series",
+        "spatial_diagnostics",
+        "spatial_history",
+        "final_cell_state",
+        "introduction_events",
+        "_day_eggs_laid",
+        "_day_births",
+        "_day_natural_deaths",
+        "_day_culled",
+        "_day_bottleneck_losses",
         "strain_pair_stats",
         "ci_loss_events",
         "lgt_events",
+        "host_antidote_capture_events",
+        "strain_module_transfer_events",
         "horizontal_transfer_events",
         "bottleneck_events",
         "current_fitness_factor",
@@ -139,9 +151,42 @@ class Experiment:
         self.host_antidote_frequency_over_time: list[float] = []
         self.local_relatedness_over_time: list[float] = []
         self.female_census_over_time: list[int] = []
+        # Carrier-weighted evolutionary and per-host repertoire diagnostics.
+        # These are populated alongside the full (non-lean) daily statistics
+        # so targeted drivers can analyze selection and multi-system
+        # coexistence without reconstructing everything from strain logs.
+        self.evolutionary_series: dict[str, list[float]] = {
+            "ciKillRateP10": [],
+            "ciKillRateP50": [],
+            "ciKillRateP90": [],
+            "ciKillRateMean": [],
+            "effectiveCiKillRateP50": [],
+            "effectiveCiKillRateMean": [],
+            "toxinActivityP50": [],
+            "metabolicCostP50": [],
+            "meanModulesPerHost": [],
+            "meanIntactModulesPerHost": [],
+            "meanDistinctSystemsPerHost": [],
+            "multiSystemHostFraction": [],
+            "meanHostAntidoteAlleles": [],
+            "multiAntidoteHostFraction": [],
+        }
+        # Optional spatial/population diagnostics are off by default so the
+        # normal sweep and single-run outputs remain compact.
+        self.spatial_diagnostics = False
+        self.spatial_history: list[dict] = []
+        self.final_cell_state: list[list[dict]] = []
+        self.introduction_events: list[dict] = []
+        self._day_eggs_laid = 0
+        self._day_births = 0
+        self._day_natural_deaths = 0
+        self._day_culled = 0
+        self._day_bottleneck_losses = 0
         self.strain_pair_stats: dict[str, list[float]] = {}
         self.ci_loss_events = 0
         self.lgt_events = 0
+        self.host_antidote_capture_events = 0
+        self.strain_module_transfer_events = 0
         self.horizontal_transfer_events = 0
         self.bottleneck_events = 0
         self.current_fitness_factor = 1.0
@@ -234,6 +279,255 @@ class Experiment:
         if self.migration_distance_count <= 0:
             return None
         return self.migration_distance_sum / self.migration_distance_count
+
+    @staticmethod
+    def _quantile(values: list[float], fraction: float) -> float:
+        """Linear-interpolated quantile for a non-empty list."""
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        if len(ordered) == 1:
+            return float(ordered[0])
+        position = (len(ordered) - 1) * max(0.0, min(1.0, fraction))
+        lower = int(math.floor(position))
+        upper = int(math.ceil(position))
+        if lower == upper:
+            return float(ordered[lower])
+        weight = position - lower
+        return float(
+            ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+        )
+
+    def note_births(self, eggs: int, surviving: int) -> None:
+        """Accumulate eggs laid / surviving offspring for the current day."""
+        self._day_eggs_laid += int(max(0, eggs))
+        self._day_births += int(max(0, surviving))
+
+    def note_natural_death(self) -> None:
+        self._day_natural_deaths += 1
+
+    def note_culled(self, count: int) -> None:
+        self._day_culled += int(max(0, count))
+
+    def note_bottleneck_losses(self, count: int) -> None:
+        self._day_bottleneck_losses += int(max(0, count))
+
+    def begin_day_metrics(self) -> None:
+        """Reset per-day event counters before the daily activity pass."""
+        self._day_eggs_laid = 0
+        self._day_births = 0
+        self._day_natural_deaths = 0
+        self._day_culled = 0
+        self._day_bottleneck_losses = 0
+
+    def record_evolutionary_day(
+        self,
+        infected_insects: list,
+        all_insects: list,
+        params,
+    ) -> None:
+        """Append carrier-weighted trait and per-host repertoire statistics.
+
+        Trait quantiles are weighted by infected host-strain associations, so
+        a strain carried by many hosts contributes proportionally.  Per-host
+        repertoire measures ask whether a single mosquito carries multiple
+        distinct intact toxin-antitoxin modules (relevant to multi-system
+        coexistence, rather than merely counting modules across lineages).
+        Host-antidote metrics cover all living hosts, including uninfected
+        ones, because chromosomal resistance can spread independently.
+        """
+        ci_values: list[float] = []
+        effective_values: list[float] = []
+        activity_values: list[float] = []
+        cost_values: list[float] = []
+        modules_per_host: list[float] = []
+        intact_per_host: list[float] = []
+        distinct_per_host: list[float] = []
+        multi_host_count = 0
+        antidote_counts: list[float] = []
+        multi_antidote_count = 0
+        # Host-antidote metrics cover every living host, including
+        # uninfected hosts, because chromosomal resistance can spread
+        # independently of the infection.
+        for host in all_insects:
+            antidote_count = len(host._antidotes)
+            antidote_counts.append(float(antidote_count))
+            if antidote_count >= 2:
+                multi_antidote_count += 1
+        for host in infected_insects:
+            host_modules = 0
+            intact_modules = 0
+            signatures: set[tuple] = set()
+            for strain in host._infections:
+                ci_values.append(float(getattr(strain, "ci_kill_rate", 0.0)))
+                effective_values.append(
+                    float(strain.intrinsic_ci_strength(params))
+                )
+                activity_values.append(
+                    float(getattr(strain, "toxin_enzymatic_activity", 1.0))
+                )
+                cost_values.append(
+                    float(getattr(strain, "metabolic_cost", 0.0))
+                )
+                for module in strain.modules:
+                    host_modules += 1
+                    if (
+                        module.toxin_state == "functional"
+                        and module.antitoxin_state == "functional"
+                    ):
+                        intact_modules += 1
+                        signatures.add(
+                            (
+                                tuple(module.toxin),
+                                tuple(module.antitoxin),
+                                module.cif_type,
+                            )
+                        )
+            modules_per_host.append(float(host_modules))
+            intact_per_host.append(float(intact_modules))
+            distinct_per_host.append(float(len(signatures)))
+            if len(signatures) >= 2:
+                multi_host_count += 1
+
+        host_count = len(infected_insects)
+        all_host_count = len(all_insects)
+        series = self.evolutionary_series
+        series["ciKillRateP10"].append(self._quantile(ci_values, 0.10))
+        series["ciKillRateP50"].append(self._quantile(ci_values, 0.50))
+        series["ciKillRateP90"].append(self._quantile(ci_values, 0.90))
+        series["ciKillRateMean"].append(
+            sum(ci_values) / len(ci_values) if ci_values else 0.0
+        )
+        series["effectiveCiKillRateP50"].append(
+            self._quantile(effective_values, 0.50)
+        )
+        series["effectiveCiKillRateMean"].append(
+            sum(effective_values) / len(effective_values)
+            if effective_values
+            else 0.0
+        )
+        series["toxinActivityP50"].append(
+            self._quantile(activity_values, 0.50)
+        )
+        series["metabolicCostP50"].append(self._quantile(cost_values, 0.50))
+        series["meanModulesPerHost"].append(
+            sum(modules_per_host) / host_count if host_count else 0.0
+        )
+        series["meanIntactModulesPerHost"].append(
+            sum(intact_per_host) / host_count if host_count else 0.0
+        )
+        series["meanDistinctSystemsPerHost"].append(
+            sum(distinct_per_host) / host_count if host_count else 0.0
+        )
+        series["multiSystemHostFraction"].append(
+            multi_host_count / host_count if host_count else 0.0
+        )
+        series["meanHostAntidoteAlleles"].append(
+            sum(antidote_counts) / all_host_count if all_host_count else 0.0
+        )
+        series["multiAntidoteHostFraction"].append(
+            multi_antidote_count / all_host_count if all_host_count else 0.0
+        )
+
+    def record_spatial_day(
+        self,
+        world,
+        day: int,
+        carrying_capacity: int,
+    ) -> None:
+        """Append a compact spatial/population snapshot for one day."""
+        if not self.spatial_diagnostics:
+            return
+        total_cells = 0
+        census = 0
+        occupied_cells = 0
+        infected_cells = 0
+        cell_censuses: list[float] = []
+        cell_prevalences: list[float] = []
+        infected_prevalences: list[float] = []
+        for row in world.map:
+            for cell in row:
+                total_cells += 1
+                count = len(cell.insects)
+                if count <= 0:
+                    continue
+                infected = sum(
+                    1 for insect in cell.insects if insect._infections
+                )
+                occupied_cells += 1
+                infected_cells += 1 if infected else 0
+                census += count
+                cell_censuses.append(float(count))
+                prevalence = infected / count
+                cell_prevalences.append(prevalence)
+                if infected:
+                    infected_prevalences.append(prevalence)
+        total_capacity = total_cells * max(1, int(carrying_capacity))
+        self.spatial_history.append(
+            {
+                "day": int(day),
+                "totalCells": total_cells,
+                "census": census,
+                "carryingCapacity": total_capacity,
+                "occupiedCells": occupied_cells,
+                "infectedCells": infected_cells,
+                "emptyCells": max(0, total_cells - occupied_cells),
+                "meanCellCensus": (
+                    census / total_cells if total_cells else 0.0
+                ),
+                "cellCensusP50": self._quantile(cell_censuses, 0.50),
+                "meanCellPrevalence": (
+                    sum(cell_prevalences) / occupied_cells
+                    if occupied_cells
+                    else 0.0
+                ),
+                "cellPrevalenceP50": self._quantile(
+                    cell_prevalences, 0.50
+                ),
+                "meanInfectedCellPrevalence": (
+                    sum(infected_prevalences) / infected_cells
+                    if infected_cells
+                    else 0.0
+                ),
+                "eggsLaid": self._day_eggs_laid,
+                "births": self._day_births,
+                "naturalDeaths": self._day_natural_deaths,
+                "culled": self._day_culled,
+                "bottleneckLosses": self._day_bottleneck_losses,
+            }
+        )
+        self.begin_day_metrics()
+
+    def record_final_cell_state(self, world) -> None:
+        """Store a compact final per-cell state when spatial diagnostics are on."""
+        if not self.spatial_diagnostics:
+            return
+        state = []
+        for row in world.map:
+            state_row = []
+            for cell in row:
+                infected = sum(
+                    1 for insect in cell.insects if insect._infections
+                )
+                strain_ids = sorted(
+                    {
+                        getattr(strain, "strain_id", 0)
+                        for insect in cell.insects
+                        for strain in insect._infections
+                    }
+                )
+                state_row.append(
+                    {
+                        "x": cell.x,
+                        "y": cell.y,
+                        "terrain": cell.terrain_type,
+                        "population": len(cell.insects),
+                        "infected": infected,
+                        "strainIds": strain_ids,
+                    }
+                )
+            state.append(state_row)
+        self.final_cell_state = state
 
     def register_strain(
         self, strain: Wolbachia, origin: str | None = None
@@ -550,6 +844,7 @@ class Experiment:
             "strainFrequencyOverTime": self.strain_frequency_over_time,
             "coinfectionFrequencyOverTime": self.coinfection_frequency_over_time,
             "hostAntidoteFrequencyOverTime": self.host_antidote_frequency_over_time,
+            "evolutionarySeries": self.evolutionary_series,
             "localRelatednessOverTime": relatedness_series,
             "localRelatedness": relatedness_summary,
             "effectiveFemalePopulationSize": (
@@ -557,12 +852,18 @@ class Experiment:
             ),
             "ciLossEvents": self.ci_loss_events,
             "lgtEvents": self.lgt_events,
+            "hostAntidoteCaptureEvents": self.host_antidote_capture_events,
+            "strainModuleTransferEvents": self.strain_module_transfer_events,
             "horizontalTransferEvents": self.horizontal_transfer_events,
             "bottleneckEvents": self.bottleneck_events,
             "fixationReachedDay": self.fixation_reached_day,
             "finalPopulationSize": self.final_population_size,
             "meanMigrationDistance": self.mean_migration_distance(),
             "migrationDistanceObservations": self.migration_distance_count,
+            "introductionEvents": self.introduction_events,
+            "spatialDiagnostics": self.spatial_diagnostics,
+            "spatialHistory": self.spatial_history,
+            "finalCellState": self.final_cell_state,
             "lineageEvents": self.lineage_events,
             "repertoireEvents": self.repertoire_events,
             "cifLossOrder": self.cif_loss_order,

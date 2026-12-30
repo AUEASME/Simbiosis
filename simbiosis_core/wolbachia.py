@@ -544,6 +544,11 @@ class Wolbachia:
             deviation += params.toxin_environment_effect * (2.0 * ratio - 1.0)
         if self.has_functional_antitoxin():
             deviation += params.antitoxin_environment_benefit * (1.0 - ratio)
+        # Optional CI-strength cost for targeted evolution experiments.  The
+        # default is zero, so historical runs are numerically unchanged.
+        strength_cost = float(getattr(params, "ci_strength_cost", 0.0))
+        if strength_cost > 0.0:
+            deviation -= strength_cost * self.intrinsic_ci_strength(params)
         base = 1.0 + deviation * self.tissue_density(0, params)
         orphan = self.orphan_toxin_load(params.ci_model) * params.orphan_toxin_cost
         base *= max(0.0, 1.0 - orphan)

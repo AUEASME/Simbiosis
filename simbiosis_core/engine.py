@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import time
@@ -18,6 +19,7 @@ from .experiment_params import ExperimentParams
 from .helpers import _clamp, _shuffle
 from .insects import Insect
 from .lineage import _next_strain_id, _note_strain_id, _reset_strain_ids
+from .strain_seeding import StrainSeed
 from .wolbachia import Wolbachia
 from .world import World
 
@@ -97,10 +99,99 @@ class SimulationEngine:
         # quality insects in each cell.
         self.population_control = population_control
         experiment.well_mixed = bool(params.well_mixed)
+        # Optional targeted multi-strain introductions.  Existing founder
+        # logic is untouched when this list is empty.
+        self.strain_seeds: list[StrainSeed] = []
+        self._applied_seed_indices: set[int] = set()
         # Fixation definition: prevalence must stay at or above the threshold
         # for ``fixation_window`` consecutive simulated days.
         self.fixation_threshold = fixation_threshold
         self.fixation_window = fixation_window
+
+    def add_strain_seed(self, seed: StrainSeed) -> None:
+        """Register a targeted strain introduction before ``run`` starts."""
+        if seed.sex not in ("both", "male", "female"):
+            raise ValueError("StrainSeed.sex must be 'both', 'male' or 'female'.")
+        if seed.target not in ("uninfected", "any"):
+            raise ValueError(
+                "StrainSeed.target must be 'uninfected' or 'any'."
+            )
+        if (seed.count is None) == (seed.fraction is None):
+            raise ValueError(
+                "StrainSeed requires exactly one of count or fraction."
+            )
+        if seed.day < 0:
+            raise ValueError("StrainSeed.day must be non-negative.")
+        self.strain_seeds.append(seed)
+
+    def _seed_params(self, seed: StrainSeed) -> ExperimentParams:
+        """Clone experiment params and apply strain-specific overrides."""
+        custom = copy.copy(self.params)
+        for name, value in seed.overrides.items():
+            if not hasattr(custom, name):
+                raise ValueError(
+                    f"StrainSeed {seed.name!r}: unknown parameter {name!r}."
+                )
+            setattr(custom, name, value)
+        return custom
+
+    def _apply_due_strain_seeds(
+        self,
+        world: World,
+        all_insects: list[Insect],
+        day: int,
+    ) -> None:
+        """Apply scheduled targeted strain introductions for ``day``."""
+        for index, seed in enumerate(self.strain_seeds):
+            if index in self._applied_seed_indices or seed.day != day:
+                continue
+            self._applied_seed_indices.add(index)
+            custom_params = self._seed_params(seed)
+            template = Wolbachia(custom_params)
+            self.experiment.register_strain(
+                template, origin=f"introduction:{seed.name}"
+            )
+            if seed.sex == "male":
+                candidates = [host for host in all_insects if host.sex == 1]
+            elif seed.sex == "female":
+                candidates = [host for host in all_insects if host.sex == 0]
+            else:
+                candidates = list(all_insects)
+            if seed.target == "uninfected":
+                candidates = [
+                    host for host in candidates if not host._infections
+                ]
+            if seed.count is not None:
+                requested = max(0, int(seed.count))
+            else:
+                requested = int(
+                    round(len(candidates) * max(0.0, float(seed.fraction)))
+                )
+            count = min(requested, len(candidates))
+            chosen = (
+                random.sample(candidates, count) if count > 0 else []
+            )
+            infected_now = 0
+            for host in chosen:
+                before = len(host._infections)
+                host.introduce_infection(
+                    custom_params, template, allow_additional=True
+                )
+                if len(host._infections) > before:
+                    infected_now += 1
+            self.experiment.introduction_events.append(
+                {
+                    "day": int(day),
+                    "name": seed.name,
+                    "strainId": template.strain_id,
+                    "requested": requested,
+                    "infected": infected_now,
+                    "eligibleHosts": len(candidates),
+                    "sex": seed.sex,
+                    "target": seed.target,
+                    "overrides": dict(seed.overrides),
+                }
+            )
 
     def _select_mate(self, eligible_males: list[Insect]):
         """Pick one mature male according to the configured mating mode."""
@@ -128,6 +219,7 @@ class SimulationEngine:
         removed = cell_insects[self.carrying_capacity :]
         for insect in removed:
             self.experiment.record_migration(insect)
+        self.experiment.note_culled(len(removed))
         del cell_insects[self.carrying_capacity :]
 
     def _fitness_factor(self, day: int) -> float:
@@ -199,9 +291,20 @@ class SimulationEngine:
         kept here so the RNG order of horizontal transfer followed by LGT is
         identical to the single-pass implementation.
         """
-        horizontal_rate = self.params.horizontal_transmission_rate
-        lgt_rate = self.params.lgt_rate
-        if horizontal_rate <= 0.0 and lgt_rate <= 0.0:
+        params = self.params
+        horizontal_rate = params.horizontal_transmission_rate
+        lgt_rate = params.lgt_rate
+        capture_rate = params.host_antidote_capture_rate
+        transfer_rate = params.strain_module_transfer_rate
+        if capture_rate < 0.0:
+            capture_rate = lgt_rate
+        if transfer_rate < 0.0:
+            transfer_rate = lgt_rate
+        if (
+            horizontal_rate <= 0.0
+            and capture_rate <= 0.0
+            and transfer_rate <= 0.0
+        ):
             return
 
         for row in world.map:
@@ -211,7 +314,7 @@ class SimulationEngine:
                     continue
                 if horizontal_rate > 0.0:
                     self._horizontal_transmission_cell(insects, horizontal_rate)
-                if lgt_rate > 0.0:
+                if capture_rate > 0.0 or transfer_rate > 0.0:
                     self._apply_lgt_cell(insects, lgt_rate)
 
     def _horizontal_transmission_cell(
@@ -243,11 +346,119 @@ class SimulationEngine:
                 experiment.register_strain(clone)
                 experiment.horizontal_transfer_events += 1
 
+    def _capture_host_antidote(
+        self, host: Insect, experiment: Experiment
+    ) -> None:
+        """Capture one donor toxin specificity as host chromosomal antidote."""
+        infections = host._infections
+        donor = infections[int(helpers._rand() * len(infections))]
+        donor_module = next(
+            (m for m in donor.modules if m.toxin_state == "functional"),
+            None,
+        )
+        if donor_module is not None and host.capture_antidote(
+            donor_module.toxin
+        ):
+            experiment.lgt_events += 1
+            experiment.host_antidote_capture_events += 1
+
+    def _transfer_intact_module(
+        self, host: Insect, experiment: Experiment
+    ) -> None:
+        """Transfer one intact TA module between co-infecting strains."""
+        infections = host._infections
+        count = len(infections)
+        donor_index = int(helpers._rand() * count)
+        other_index = (
+            donor_index + 1 + int(helpers._rand() * (count - 1))
+        ) % count
+        donor = infections[donor_index]
+        recipient = infections[other_index]
+        intact_module = next(
+            (
+                m
+                for m in donor.modules
+                if m.toxin_state == "functional"
+                and m.antitoxin_state == "functional"
+            ),
+            None,
+        )
+        if intact_module is None:
+            return
+        transfer = recipient.binary_fission(0.0)
+        transfer._ensure_own_modules()
+        incoming = intact_module.copy()
+        slot = next(
+            (
+                i
+                for i, m in enumerate(transfer.modules)
+                if m.toxin_state != "functional"
+            ),
+            None,
+        )
+        if slot is not None:
+            transfer.modules[slot] = incoming
+        elif len(transfer.modules) < MAX_MODULES:
+            transfer.modules.append(incoming)
+        else:
+            transfer.modules[
+                int(helpers._rand() * len(transfer.modules))
+            ] = incoming
+        transfer.ci_kill_rate = max(
+            transfer.ci_kill_rate, getattr(donor, "ci_kill_rate", 0.0)
+        )
+        transfer.ci_rescue_rate = max(
+            transfer.ci_rescue_rate, getattr(donor, "ci_rescue_rate", 0.0)
+        )
+        _note_strain_id(getattr(recipient, "strain_id", 0))
+        _note_strain_id(getattr(donor, "strain_id", 0))
+        transfer.strain_id = _next_strain_id()
+        transfer.parent_strain_id = getattr(recipient, "strain_id", 0)
+        infections[other_index] = transfer
+        if not experiment.lean_diagnostics:
+            experiment.register_strain(transfer, origin="lgt")
+            experiment.lineage_events.append(
+                {
+                    "parentStrainId": transfer.parent_strain_id,
+                    "childStrainId": transfer.strain_id,
+                    "event": "lgt",
+                }
+            )
+        experiment.lgt_events += 1
+        experiment.strain_module_transfer_events += 1
+
     def _apply_lgt_cell(self, insects: list[Insect], lgt_rate: float) -> None:
-        """Apply lateral transfer and host-antidote capture within one cell."""
+        """Apply lateral transfer and host-antidote capture within one cell.
+
+        The legacy behavior uses one shared LGT draw and applies both host
+        antidote capture and intact-module transfer as before.  When either
+        process has an explicit rate other than the -1 ``--lgt-rate``
+        sentinel, the two processes are sampled independently so targeted
+        experiments can isolate them.
+        """
         experiment = self.experiment
+        params = self.params
+        capture_rate = params.host_antidote_capture_rate
+        transfer_rate = params.strain_module_transfer_rate
+        separate_controls = capture_rate >= 0.0 or transfer_rate >= 0.0
+        if capture_rate < 0.0:
+            capture_rate = lgt_rate
+        if transfer_rate < 0.0:
+            transfer_rate = lgt_rate
         for host in insects:
             if len(host._infections) < 2:
+                continue
+            if separate_controls:
+                if (
+                    capture_rate > 0.0
+                    and helpers._rand() < capture_rate
+                ):
+                    self._capture_host_antidote(host, experiment)
+                if (
+                    transfer_rate > 0.0
+                    and helpers._rand() < transfer_rate
+                ):
+                    self._transfer_intact_module(host, experiment)
                 continue
             if helpers._rand() >= lgt_rate:
                 continue
@@ -271,6 +482,7 @@ class SimulationEngine:
                 donor_module.toxin
             ):
                 experiment.lgt_events += 1
+                experiment.host_antidote_capture_events += 1
 
             # Transfer an INTACT toxin-antitoxin tandem into a daughter of
             # the recipient strain, creating a new lineage.  Martinez et al.
@@ -334,6 +546,7 @@ class SimulationEngine:
                     }
                 )
             experiment.lgt_events += 1
+            experiment.strain_module_transfer_events += 1
 
     def _apply_bottleneck(self, world: World) -> None:
         """Randomly thin each cell to model colony bottlenecks.
@@ -353,8 +566,10 @@ class SimulationEngine:
                 keep = int(round(len(insects) * survival))
                 if keep < len(insects):
                     _shuffle(insects)
-                    for insect in insects[keep:]:
+                    removed = insects[keep:]
+                    for insect in removed:
                         self.experiment.record_migration(insect)
+                    self.experiment.note_bottleneck_losses(len(removed))
                     del insects[keep:]
         self.experiment.bottleneck_events += 1
 
@@ -376,8 +591,10 @@ class SimulationEngine:
                 )
             else:
                 _shuffle(all_insects)
-            for insect in all_insects[total_capacity:]:
+            removed = all_insects[total_capacity:]
+            for insect in removed:
                 self.experiment.record_migration(insect)
+            self.experiment.note_culled(len(removed))
             del all_insects[total_capacity:]
         cells = []
         for row in world.map:
@@ -815,6 +1032,9 @@ class SimulationEngine:
         experiment.average_relative_survival_over_time.append(
             sum_beta / num_strains if num_strains else 0.0
         )
+        experiment.record_evolutionary_day(
+            infected_insects, all_insects, params
+        )
 
     def _regulate_population(
         self, world: World, all_insects: list[Insect]
@@ -903,6 +1123,7 @@ class SimulationEngine:
         experiment.final_strain_counts = final_strain_counts
         for insect in all_insects:
             experiment.record_migration(insect)
+        experiment.record_final_cell_state(world)
         experiment.simulation_length = current_day
         experiment.stop_reason = stop_reason
         if display is not None:
@@ -955,8 +1176,16 @@ class SimulationEngine:
         )
         post_fixation_remaining = 0
         bottleneck_period = int(params.bottleneck_period)
+        if experiment.spatial_diagnostics:
+            experiment.record_spatial_day(world, 0, self.carrying_capacity)
 
         while True:
+            # Apply any targeted strain introductions scheduled for this day
+            # before counting infection status and recording daily totals.
+            if self.strain_seeds:
+                self._apply_due_strain_seeds(
+                    world, all_insects, current_day
+                )
             experiment.current_fitness_factor = self._fitness_factor(current_day)
             world.barrier_active = current_day < isolation_days
 
@@ -1019,6 +1248,7 @@ class SimulationEngine:
             )
 
             # --- Advance one day ------------------------------------------
+            experiment.begin_day_metrics()
             self._insect_day(all_insects, world, current_day)
 
             if (
@@ -1029,6 +1259,10 @@ class SimulationEngine:
 
             all_insects = self._regulate_population(world, all_insects)
             current_day += 1
+            if experiment.spatial_diagnostics:
+                experiment.record_spatial_day(
+                    world, current_day, self.carrying_capacity
+                )
             self._draw_frame(display, world, current_day, all_insects, delay)
 
             if fixation_reached and post_fixation_remaining > 0:

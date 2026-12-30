@@ -589,6 +589,7 @@ class Insect:
     def _die(self, world: "World", experiment: "Experiment") -> None:
         world.map[self.y][self.x].insects.remove(self)
         experiment.record_migration(self)
+        experiment.note_natural_death()
 
     def reproduce(
         self,
@@ -778,6 +779,7 @@ class Insect:
             stats = experiment.cross_type_stats[category]
             stats[0] += eggs
             stats[1] += surviving_total
+            experiment.note_births(eggs, surviving_total)
 
         self.breeding_successes = float(surviving_total)
         mate.breeding_successes = float(surviving_total)

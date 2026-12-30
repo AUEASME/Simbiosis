@@ -23,8 +23,8 @@ import time
 import traceback
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-DEFAULT_OUTPUT = "ta_origin_sweep_results.csv"
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUTPUT = "[4] ta_origin_sweep_results.csv"
 REPEATS_PER_JOB = 1
 DEFAULT_MAX_TASKS_PER_CHILD = 1
 SWEEP_DESIGNS = ("auto", "full", "one-at-a-time")

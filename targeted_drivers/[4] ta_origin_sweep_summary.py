@@ -6,14 +6,15 @@ import argparse
 import csv
 from pathlib import Path
 
-import ta_origin_sweep
+from targeted_drivers import ta_origin_sweep
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Read a ta_origin_sweep results CSV and write its Markdown "
-            "summary, using the same aggregation as ta_origin_sweep.py."
+            "summary, using the same aggregation as "
+            "targeted_drivers/ta_origin_sweep.py."
         )
     )
     parser.add_argument(

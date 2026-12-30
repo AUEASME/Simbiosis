@@ -110,6 +110,10 @@ from simbiosis_core.insects import (
     StoredMate,
 )
 
+from simbiosis_core.strain_seeding import (
+    StrainSeed,
+)
+
 from simbiosis_core.world import (
     BLOOD_MEAL_MIN_PROBABILITY,
     DEFAULT_WATER_FRACTION,

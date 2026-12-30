@@ -153,6 +153,20 @@ NATURE_OPTIONS: tuple[_Opt, ...] = (
     _Opt("isolation_days", 0, 0, 100000,
          "Isolate west/east halves for this many days, then allow secondary "
          "contact (Intra-lineage microevolution 2024 two-step emergence)."),
+    # Targeted driver support: an optional direct fecundity cost of CI
+    # strength (0 disables, preserving the historical neutral model) and
+    # separate controls for the two processes previously combined under
+    # --lgt-rate.  A -1 rate means "use --lgt-rate".
+    _Opt("ci_strength_cost", 0.0, 0.0, 2.0,
+         "Optional fecundity cost proportional to intrinsic CI strength; "
+         "0 disables the cost (default 0)."),
+    _Opt("host_antidote_capture_rate", -1.0, -1.0, 1.0,
+         "Per-day probability of capturing a donor toxin as a host "
+         "chromosomal antidote inside a co-infected host; -1 uses "
+         "--lgt-rate (default -1)."),
+    _Opt("strain_module_transfer_rate", -1.0, -1.0, 1.0,
+         "Per-day probability of transferring an intact module between "
+         "co-infecting strains; -1 uses --lgt-rate (default -1)."),
 )
 
 # Every remaining scalar CLI/preset option.  Parser flags, preset resolution,

@@ -463,6 +463,9 @@ def main(argv: list[str] | None = None) -> int:
             experiment, engine = _build_experiment(
                 preset_name, resolved, spec, index, len(run_specs)
             )
+            experiment.spatial_diagnostics = bool(
+                getattr(args, "spatial_diagnostics", False)
+            )
             # Sweep/no-save runs need only the summary scalars: skip the
             # large per-day strain-history, relatedness and trait series
             # while retaining infection_ratio and final origin-study counts.

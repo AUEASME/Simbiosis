@@ -1,0 +1,6 @@
+1. If increasing CI strength (kill rate) is _not_ selected for in the host insect (see Turelli 1994), then how does it arise in the first place? How does it evolve? Can a simulation test this?
+2. In nature, we observe a plethora of diverse CI systems — specifically, a given genome might contain 2-3 diverse copies of different TA systems. Thus, sometimes a single organism has multiple systems. How do multiple systems arise if they are not selected for? Can a simulation test this?
+3. Can we model sweeps of new CI systems? Can we model how one novel TA system emerges and takes over another?
+4. How do the TA systems evolve and assemble (the chicken or egg problem)? Can this be modeled? How does an antitoxin gene come to be? How does a toxin gene come to be? What conditions cause them to co-associate and assemble into a complete TA system?
+5. How do insect populations structures change if we alter parameters of CI? Are certain infected populations replaced by others? Are certain regions wiped out? How do _Wolbachia_ infections impact fecundity, reproduction, and carrying capacity? Can we model this?
+6. Can we model horizontal transfer of toxin antitoxins into host genomes and see how this impacts CI and population structures?
