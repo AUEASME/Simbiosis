@@ -724,3 +724,13 @@ The project notes in [`background/notes/`](./background/notes) motivated additio
 - CI-strength hypomorphs follow Beckmann et al. (2021, PNAS 118:e2113271118, [PDF](./background/papers/set_2/beckmann-et-al-2021-a-single-mutation-weakens-symbiont-induced-reproductive-manipulation-through-reductions-in.pdf)): a single hypomorphic mutation multiplies per-module catalytic activity by 1/2.4, calibrated to the CidB V875L DUB-domain mutation (~2.4-fold lower K63 deubiquitylation efficiency, ~2.6-fold weaker transgenic CI); copy number/density can partially compensate while `toxin_state="degraded"` represents a truncation/catalytic-null that cannot. Not modelled from that paper: separate K63/K48 substrate kinetics, amino-acid sequence/structural effects (e.g. the neutral H970Y variant is not tracked), host-genotype modulation of CI strength, and a separate transgene driver/expression-level trait (copy number and density proxy expression).
 
 The implementation, equations and paper/note references are documented in this README and in the comments of [`simbiosis.py`](./simbiosis.py).
+
+## Next Steps
+
+0. Break `simbiosis_optimized.py` into several smaller files to increase comprehensibility.
+1. Improve world maps:
+    1. Use Perlin noise to generate larger bodies of water that are more sparse (so like actual lakes).
+    2. Use Perlin noise to generate a human population distribution across the map, with the female mosquitoes more likely to find blood meals in higher-population areas (note that there should not be humans living on water cells).
+2. Implement gravity model for migration, on Nick's recommendation.
+3. Add some kind of migration parameter to the simulation, and log it to the output data alongside other variables (and its relationship to them).
+4. Draw conclusions from sweep results.
