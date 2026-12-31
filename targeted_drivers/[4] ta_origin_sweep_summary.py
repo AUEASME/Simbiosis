@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 from pathlib import Path
 
-from targeted_drivers import ta_origin_sweep
+
+def _load_sweep_module():
+    path = Path(__file__).resolve().parent / "[4] ta_origin_sweep.py"
+    spec = importlib.util.spec_from_file_location("ta_origin_sweep", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+ta_origin_sweep = _load_sweep_module()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -14,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Read a ta_origin_sweep results CSV and write its Markdown "
             "summary, using the same aggregation as "
-            "targeted_drivers/ta_origin_sweep.py."
+            "targeted_drivers/[4] ta_origin_sweep.py."
         )
     )
     parser.add_argument(

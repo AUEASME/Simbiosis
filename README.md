@@ -10,9 +10,7 @@ This work builds off “Modeling emergence of Wolbachia toxin-antidote protein f
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
 | [`simbiosis.py`](./simbiosis.py)                       | Thin Python 3 CLI entry point and compatibility façade; re-exports the public API from the implementation package.             |
 | [`simbiosis_core/`](./simbiosis_core)                  | Standard-library-only agent-based simulation package, analytical helpers and CLI implementation, optimized for CPU-bound runs. |
-| [`targeted_drivers/ta_origin_sweep.py`](./targeted_drivers/ta_origin_sweep.py) | Standard-library parallel driver that runs paired toxin-first/antitoxin-first parameter sweeps through the `simbiosis.py` CLI. |
-| [`ta_origin_sweep_summary.py`](./ta_origin_sweep_summary.py) | Regenerates the Markdown origin-sweep summary from an existing results CSV without rerunning simulations.                  |
-| [`targeted_drivers/`](./targeted_drivers)              | Focused drivers for the research questions in [`background/open_research_questions.md`](./background/open_research_questions.md), using engine-level spatial, evolutionary and multi-strain diagnostics. |
+| [`targeted_drivers/`](./targeted_drivers)              | Research-question drivers, shared helpers and generated result artifacts. Contains the broad paired origin sweep (`[4] ta_origin_sweep.py`) and its summary regenerator (`[4] ta_origin_sweep_summary.py`), plus the five direct-engine Q1/Q2/Q3/Q5/Q6 drivers with numeric prefixes `[1]`, `[2]`, `[3]`, `[5]` and `[6]`. |
 | [`tests/test_simbiosis.py`](./tests/test_simbiosis.py) | `pytest` suite covering the analytical helpers, agent-based rules, origin study, sweep driver, targeted drivers, diagnostics and CLI output. |
 | [`background/`](./background)                          | Reference papers, paper notes and project notes used for the model's biological assumptions.                                   |
 
@@ -44,7 +42,7 @@ The implementation is split by responsibility under [`simbiosis_core/`](./simbio
 
 To keep hot paths fast, [`simbiosis_core/`](./simbiosis_core) precomputes each cell's neighbours, inlines traversal checks in cell moves, skips zero-rate fission and repertoire steps, shares CI modules copy-on-write between parent and offspring strains, caches strain registration, streamlines offspring creation and uses an inlined Fisher-Yates shuffle that consumes the same random numbers as `random.shuffle`. With `--no-save` and neither `--trend-csv` nor `--trend-svg`, it also enables lean diagnostics: strain metadata, lineage records and the per-day strain, relatedness, repertoire, census and trait series are not collected. The overall infection-prevalence series, event counters and final origin-study counts are retained, so printed results are unaffected.
 
-Inside [`options.py`](./simbiosis_core/options.py), every scalar CLI and preset option is declared once in `SCALAR_OPTIONS` (the repertoire/density/expression entries in `NATURE_OPTIONS` plus the remaining traits and runtime options). Argument parsing, preset resolution, range validation, `scenarioParameters` serialization and `ExperimentParams` construction all derive from that table. Long running rules are split into focused helpers: `Insect.reproduce` in [`insects.py`](./simbiosis_core/insects.py) delegates brood size, transmission grouping, hatch probability and offspring creation; `Wolbachia.binary_fission` in [`wolbachia.py`](./simbiosis_core/wolbachia.py) delegates mutation, CI loss, hypomorph activity, repertoire changes and lineage recording; and `SimulationEngine.run` in [`engine.py`](./simbiosis_core/engine.py) delegates founding, daily statistics, population regulation, display and finalization. `main` in [`cli.py`](./simbiosis_core/cli.py) is a short pipeline over `ResolvedParameters`, `RunSpec`, `_build_experiment` and the output writers. The package layers from constants/helpers through the model classes and engine to the CLI; the thin [`simbiosis.py`](./simbiosis.py) façade re-exports the documented classes, helpers, option tables and `main`, so existing `import simbiosis` callers and [`targeted_drivers/ta_origin_sweep.py`](./targeted_drivers/ta_origin_sweep.py) keep working.
+Inside [`options.py`](./simbiosis_core/options.py), every scalar CLI and preset option is declared once in `SCALAR_OPTIONS` (the repertoire/density/expression entries in `NATURE_OPTIONS` plus the remaining traits and runtime options). Argument parsing, preset resolution, range validation, `scenarioParameters` serialization and `ExperimentParams` construction all derive from that table. Long running rules are split into focused helpers: `Insect.reproduce` in [`insects.py`](./simbiosis_core/insects.py) delegates brood size, transmission grouping, hatch probability and offspring creation; `Wolbachia.binary_fission` in [`wolbachia.py`](./simbiosis_core/wolbachia.py) delegates mutation, CI loss, hypomorph activity, repertoire changes and lineage recording; and `SimulationEngine.run` in [`engine.py`](./simbiosis_core/engine.py) delegates founding, daily statistics, population regulation, display and finalization. `main` in [`cli.py`](./simbiosis_core/cli.py) is a short pipeline over `ResolvedParameters`, `RunSpec`, `_build_experiment` and the output writers. The package layers from constants/helpers through the model classes and engine to the CLI; the thin [`simbiosis.py`](./simbiosis.py) façade re-exports the documented classes, helpers, option tables and `main`, so existing `import simbiosis` callers and [`ta_origin_sweep.py`](<./targeted_drivers/[4] ta_origin_sweep.py>) keep working.
 
 `ConsoleDisplay` in [`console.py`](./simbiosis_core/console.py) renders the simulation to the terminal as a matrix of coloured `■` characters that updates in place each day. The live view uses the terminal's alternate screen buffer, so redraws do not accumulate in scrollback; when output is redirected it prints a single final snapshot instead. Red cells are uninfected, blue cells are infected, and white cells are empty (mixed cells are purple). The environment map is shown beside the infection map: with colour, cyan is water and land grades from green at low elevation to brown at high elevation; with `--no-color`, they use `~` for water, `.` for lowland, `:` for mid-elevation and `^` for highland.
 
@@ -126,27 +124,32 @@ The simulation is an overlapping-generation, grid-based individual model of _Wol
 
 ```mermaid
 flowchart TD
-    A["Create terrain, resources, insects and founder strains"] --> B["Seed initial infections and host antidotes"]
-    B --> B2["Apply targeted StrainSeed introductions scheduled for this day"]
-    B2 --> C{"Stop condition met?"}
-    C -->|"Eradicated"| Z["Finalize counts, summaries and outputs"]
-    C -->|"Fixation reached and no post-fixation window"| Z
-    C -->|"Day limit"| Z
-    C -->|"Continue"| D["Record prevalence, traits, repertoire, relatedness and lineage statistics"]
-    D --> E["Each insect migrates: mature females seek blood or oviposition sites; others move by density or random movement"]
-    E --> F["Mature females mate once over land and store sperm; mated gravid females on water lay a brood after eggs develop 2-5 days"]
-    F --> G["Eggs inherit strains independently; CI rescue is evaluated per toxin module"]
-    G --> H["Offspring inherit host quality and antidotes; strains mutate, lose loci, rearrange repertoires or recruit partners"]
-    H --> I["Insects age; cooldown and egg development tick down; baseline mortality and infection-dependent survival apply"]
-    I --> J["Horizontal transmission and lateral gene transfer act between co-located hosts"]
-    J --> K{"Bottleneck day?"}
-    K -->|"Yes"| L["Thin each cell by bottleneck survival"]
-    K -->|"No"| M{"Population regulation"}
-    L --> M
-    M -->|"Default"| N["Trim each cell to carrying capacity"]
-    M -->|"Well-mixed"| O["Trim global population and redistribute"]
-    N --> C
-    O --> C
+    A["Create terrain and resources; populate insects and founder strains"] --> B["Seed initial infections and host antidotes; reset lineage IDs"]
+    B --> C["Start of simulated day:<br/>apply due StrainSeed introductions;<br/>draw shared daily fitness factor; set isolation barrier"]
+    C --> D["Count infected and total males and females"]
+    D --> E{"Eradicated, day limit, or fixation with no post-fixation window?"}
+    E -->|"Terminate"| Z["Finalize counts, summaries and outputs"]
+    E -->|"Continue"| F["Record daily prevalence, trait/repertoire/evolutionary,<br/>relatedness and strain statistics;<br/>reset daily event counters"]
+    F --> G{"Well-mixed mode?"}
+    G -->|"No: spatial model"| H["Shuffle insects; run migration pass:<br/>unfed mature females seek land and blood meals;<br/>gravid females seek water; others use density/random movement;<br/>elevation traversal check applies to cell entry"]
+    H --> I["Index mature males after movement;<br/>unmated mature females mate once over land and store mate"]
+    I --> J["On water, mated females with developed eggs lay one brood<br/>if cooldown clear and clutch cap not reached;<br/>brood uses stored sperm, condition-dependent F and per-module CI hatch"]
+    J --> K["Offspring inherit host quality and antidotes;<br/>strains inherit, mutate, lose loci, rearrange repertoires or recruit partners"]
+    G -->|"Yes: global mating pool"| L["No spatial movement or water constraint;<br/>assume blood meal when out of cooldown;<br/>females mate once and lay if ready"]
+    L --> K
+    K --> M["Age all insects; tick cooldown and egg development;<br/>apply baseline mortality with optional host-quality coupling<br/>and infection relative-survival modifiers"]
+    M --> N["Horizontal host-to-host transmission and LGT act between co-located hosts"]
+    N --> O{"Bottleneck day?"}
+    O -->|"Yes"| P["Thin each cell by bottleneck survival"]
+    O -->|"No"| Q{"Population regulation"}
+    P --> Q
+    Q -->|"Spatial: default random or fitness culling"| R["Trim each cell to carrying capacity"]
+    Q -->|"Well-mixed: global cap"| S["Trim global population and redistribute uniformly"]
+    R --> T["Increment day; record spatial diagnostics if enabled;<br/>draw frame; decrement post-fixation window if active"]
+    S --> T
+    T --> U{"Post-fixation window exhausted?"}
+    U -->|"Yes"| Z
+    U -->|"No"| C
 ```
 
 ### Stopping and fixation
@@ -219,13 +222,15 @@ For each brood of a mated female (fertilised by her single stored mate after a b
 
 ```mermaid
 flowchart TD
-    A["Male strain and toxin module"] --> B["Context-dependent kill: s_h x somatic tropism x localization x enzymatic activity x male density x age decay x temperature"]
-    B --> C["Module kill = 1 - (1 - kill x module activity)^copies"]
-    D["Egg inherited strains and maternal host antidotes"] --> E["Best rescue = max(host antidote match, strain rescue x binding affinity x bit-match)"]
-    C --> F["Module hatch factor = 1 - module_kill x (1 - rescue)"]
-    E --> F
-    F -->|"More modules or male strains"| A
-    F --> G["Brood hatch probability"]
+    A["Father carries one or more strains;<br/>consider each functional toxin module"] --> B{"2x1 model and module antitoxin<br/>is not functional?"}
+    B -->|"Yes"| X["Inert module: no CI and no orphan-toxin cost"]
+    B -->|"No: TA model or functional 2x1 module"| C["Context-dependent kill = ci_kill_rate x somatic_tropism<br/>x toxin_localization x toxin_enzymatic_activity<br/>x male-hub tissue density x age decay x temperature"]
+    C --> D["Module kill = 1 - (1 - kill x module activity)^copies"]
+    E["Egg inherited strains and maternal host antidotes"] --> F["Best rescue = max host-antidote match,<br/>strain ci_rescue_rate x binding_affinity x bit-match<br/>with functional antitoxin modules"]
+    D --> G["Module hatch factor = 1 - module_kill x (1 - rescue)"]
+    F --> G
+    G --> H["Multiply hatch factors across all functional modules<br/>and all carried father strains; if father has no strain, hatch = 1"]
+    H --> I["Brood hatch probability"]
 ```
 
 ### Lock-and-key repertoires
@@ -509,16 +514,16 @@ Rankin et al. (2012) resolve the TA “chicken-and-egg” problem by requiring o
 
 ```mermaid
 flowchart LR
-    T["Founder: toxin only"] --> T1{"Cell amino-acid / analogue ratio"}
+    T["Founder: toxin only<br/>no CI; not charged orphan-toxin cost"] --> T1{"Cell amino-acid / analogue ratio"}
     T1 -->|"Amino-acid rich"| TB["Direct fecundity benefit"]
     T1 -->|"Analogue rich"| TC["Direct fecundity cost"]
     TB --> TR["Survive and spread as solo lineage"]
     TC --> TR
-    TR -->|"Rare recruitment at ta_recruit_rate"| C["Complete cognate TA pair"]
+    TR -->|"Rare recruitment at ta_recruit_rate"| C["Complete cognate TA pair<br/>ta_phase = complex"]
 
-    A["Founder: antitoxin only"] --> A1{"Cell amino-acid / analogue ratio"}
+    A["Founder: antitoxin only<br/>no CI"] --> A1{"Cell amino-acid / analogue ratio"}
     A1 -->|"Analogue rich"| AB["Direct fecundity benefit"]
-    A1 -->|"Amino-acid rich"| AC["No direct benefit; baseline cost only"]
+    A1 -->|"Amino-acid rich"| AC["Small or no direct benefit;<br/>baseline metabolic cost still applies"]
     AB --> AR["Survive and spread as solo lineage"]
     AC --> AR
     AR -->|"Rare recruitment at ta_recruit_rate"| C
@@ -531,19 +536,19 @@ The default `ta-origin` preset runs a paired study: two benefit strengths (`--ta
 
 ```mermaid
 sequenceDiagram
-    participant CLI as CLI study driver
-    participant Pair as Paired trial i
+    participant CLI as CLI paired study
+    participant Pair as Pair i
     participant T as Toxin-first run
     participant A as Antitoxin-first run
     participant S as Summary
-    CLI->>Pair: Seed + benefit strength
-    Pair->>Pair: Generate terrain under pair seed
-    Pair->>T: Reset same seed + shared terrain
+    CLI->>Pair: Combination + repeat + benefit + pair_seed (study_seed + pair_id)
+    Pair->>Pair: Generate terrain once under pair_seed
+    Pair->>T: Reset RNG to pair_seed and share terrain and initial conditions
     T-->>Pair: Fixation record, prevalence, recruitment
-    Pair->>A: Reset same seed + shared terrain
+    Pair->>A: Reset RNG to pair_seed and share terrain and initial conditions
     A-->>Pair: Fixation record, prevalence, recruitment
-    Pair->>S: Append paired outcome
-    CLI->>S: Summarize fixed counts and paired wins
+    Pair->>S: Append paired outcomes and functional-CI counts
+    CLI->>S: Summarize fixation rates (95% Wilson CI), paired wins and McNemar p
 ```
 
 `--ta-origin` also accepts `toxin-first`, `antitoxin-first` or `none` for single-run studies; `none` preserves all legacy presets. The final report prints fixed runs, exact vs near fixation, recruitment counts, mean fixation day, mean final prevalence, mean complete-complex frequency, mean functional-CI frequency and paired wins/losses. **Functional-CI frequency** counts only final carriers whose recruited complex still has both a functional toxin and a functional antitoxin; it therefore diverges from complete-complex frequency when CI genes pseudogenize (Martinez et al. 2020, msaa209). The underlying summary data and `origin_summary_<timestamp>.json` additionally include fixation rates with 95% Wilson intervals, mean functional-CI frequency and the exact two-sided McNemar p-value for paired discordant outcomes.
@@ -561,7 +566,7 @@ Paired outcomes: toxin-first only 1, antitoxin-first only 1, both 4, neither 0; 
 
 ### Broad parameter sweep
 
-[`targeted_drivers/ta_origin_sweep.py`](./targeted_drivers/ta_origin_sweep.py) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (1 by default) to the simulator, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
+[`ta_origin_sweep.py`](<./targeted_drivers/[4] ta_origin_sweep.py>) runs the paired comparison over a parameter grid in parallel worker processes. It uses only the standard library, invokes `simbiosis.py` through its public CLI and writes one CSV row per sweep job; each job passes `--repeats` equal to `REPEATS_PER_JOB` (1 by default) to the simulator, and the CLI log reports both job and simulation counts. Workers are recycled after every job by default (`--max-tasks-per-child 1`) so memory accumulated by a long or highly diverse run is released before the worker handles another job. Failed jobs are reported on stderr with their full traceback and stored in the CSV `error` and `traceback` columns.
 
 The mutation-off, all-optional-neutral baseline sweep reported below was run with the earlier four-benefit, three-repeats-per-job configuration: benefit `z ∈ {0.05, 0.15, 0.30, 0.45}`, cost `c ∈ {0, 0.05, 0.10}`, recruitment `{0.005, 0.02, 0.05}`, migration `{0.15, 0.50, 1.0}` and initial prevalence `{0.05, 0.25}`, with two paired seeds and a 1600-day maximum (216 parameter combinations, 864 sweep jobs, 2592 simulations total). To obtain those 216 combinations with the current script, pass `--benefits 0.05,0.15,0.30,0.45 --elevation-probabilities 0.25` plus the neutral optional values in the example below; with the current `REPEATS_PER_JOB = 1`, that grid runs 864 simulations instead of the historical 2592.
 
@@ -598,7 +603,7 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 
 #### Sweep driver options and output
 
-`python -m targeted_drivers.ta_origin_sweep` (or `python targeted_drivers/ta_origin_sweep.py` from the repository root) accepts:
+`python "targeted_drivers/[4] ta_origin_sweep.py"` from the repository root accepts:
 
 | Option                         | Default                       | Description                                                                                                                                                                            |
 | ------------------------------ | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -621,34 +626,34 @@ A focused rare-introduction sweep (`p0 ∈ {0.01, 0.02, 0.05, 0.10}`, migration 
 | `--ci-models`                  | `ta,2x1`                      | Comma-separated `--ci-model` values.                                                                                                                                                   |
 | `--toxin-enzymatic-activities` | `1.0,0.4167,0.0`              | `--toxin-enzymatic-activity` values for wild type, V875L-like ~1/2.4 DUB hypomorph and catalytically inactive toxin (Beckmann et al. 2021).                                            |
 | `--hypomorph-rates`            | `0,0.0005,0.001`              | Comma-separated `--hypomorph-rate` values for single-mutation catalytic weakening.                                                                                                     |
-| `--output`                     | `ta_origin_sweep_results.csv` | CSV output path.                                                                                                                                                                       |
+| `--output`                     | `[4] ta_origin_sweep_results.csv` | CSV output path (written relative to the current working directory).                                                                                                               |
 | `--summary`                    | `<output stem>_summary.md`    | Separate Markdown summary output path.                                                                                                                                                 |
 | `--limit`                      | 0 (disabled)                  | Internal debug limit on the number of jobs.                                                                                                                                            |
 
 Every parameter combination is run `--seeds` times (alias `--repeats`), and both origins in each paired trial receive the same seed. The seed is deterministic for each parameter combination and replicate index (`1000 + combo_id × 10 + seed_index`), so rerunning with the same driver options and simulator version reproduces the same data.
 
-To regenerate the Markdown summary from an existing results CSV without rerunning the simulations, use [`ta_origin_sweep_summary.py`](./ta_origin_sweep_summary.py):
+To regenerate the Markdown summary from an existing results CSV without rerunning the simulations, use [`ta_origin_sweep_summary.py`](<./targeted_drivers/[4] ta_origin_sweep_summary.py>):
 
 ```powershell
-python ta_origin_sweep_summary.py ta_origin_sweep_results.csv --output ta_origin_sweep_results_summary.md
+python "targeted_drivers/[4] ta_origin_sweep_summary.py" "targeted_drivers/[4] ta_origin_sweep_results.csv" --output "targeted_drivers/[4] ta_origin_sweep_results_summary.md"
 ```
 
 ```powershell
 # Default auto grid: one-at-a-time optional profiles (13608 combinations / 54432 jobs / 54432 simulations)
-python -m targeted_drivers.ta_origin_sweep
+python "targeted_drivers/[4] ta_origin_sweep.py"
 
 # Mutation-off, optional-neutral baseline sweep with one elevation level and four benefits
 # (216 combinations / 864 jobs / 864 simulations with REPEATS_PER_JOB = 1)
-python -m targeted_drivers.ta_origin_sweep --benefits 0.05,0.15,0.30,0.45 --elevation-probabilities 0.25 --mutation-rates 0 --ci-loss-rates 0 --antitoxin-loss-rates 0 --lgt-rates 0 --recombination-rates 0 --ci-models ta --toxin-enzymatic-activities 1.0 --hypomorph-rates 0
+python "targeted_drivers/[4] ta_origin_sweep.py" --benefits 0.05,0.15,0.30,0.45 --elevation-probabilities 0.25 --mutation-rates 0 --ci-loss-rates 0 --antitoxin-loss-rates 0 --lgt-rates 0 --recombination-rates 0 --ci-models ta --toxin-enzymatic-activities 1.0 --hypomorph-rates 0
 
 # Exhaustive joint optional factorial (1417176 combinations / 5668704 jobs); use with a scheduler/cluster
-python -m targeted_drivers.ta_origin_sweep --sweep-design full
+python "targeted_drivers/[4] ta_origin_sweep.py" --sweep-design full
 
 # Choose parallelism, output location and three paired trials per combination
-python -m targeted_drivers.ta_origin_sweep --workers 16 --repeats 3 --output results/ta_origin_sweep.csv
+python "targeted_drivers/[4] ta_origin_sweep.py" --workers 16 --repeats 3 --output results/ta_origin_sweep.csv
 
 # Focused rare-introduction sweep (still auto; narrow optional lists to reduce further)
-python -m targeted_drivers.ta_origin_sweep --benefits 0.15,0.30,0.45 --costs 0,0.05 --recruits 0.02,0.05 --migrations 1.0 --prevalences 0.01,0.02,0.05,0.10 --seeds 3 --days 1600 --output results/rare_sweep.csv
+python "targeted_drivers/[4] ta_origin_sweep.py" --benefits 0.15,0.30,0.45 --costs 0,0.05 --recruits 0.02,0.05 --migrations 1.0 --prevalences 0.01,0.02,0.05,0.10 --seeds 3 --days 1600 --output results/rare_sweep.csv
 ```
 
 CSV columns: `combo_id`, `hypothesis`, `seed`, `seed_index`, `benefit`, `cost`, `recruit_rate`, `migration`, `elevation_traversal_probability`, `p0`, `rc`, `stop_reason`, `sim_day`, `final_prevalence`, `fixed`, `exact_fixation`, `near_fixation`, `recruited`, `mean_fixation_day`, `mean_final_prevalence`, `complete_final_frequency`, `ci_loss_rate`, `antitoxin_loss_rate`, `lgt_rate`, `recombination_rate`, `ci_model`, `toxin_enzymatic_activity`, `hypomorph_rate`, `mutation_rate`, `sweep_design`, `sweep_axis`, `functional_ci_final_frequency`, `mean_migration_distance`, `migration_distance_observations`, `seconds`, `error`, `traceback`. `sweep_design` records the resolved grid construction (`full` or `one-at-a-time`), and `sweep_axis` records which optional axis a one-at-a-time deviation belongs to (blank for the baseline profile). Because the default auto design uses one-at-a-time optional profiles, CI-loss, antitoxin-loss, LGT, recombination, CI-model, enzyme-activity and hypomorph-rate breakdowns compare each level only against matched baseline rows plus that same axis's deviations; overall and core-axis summaries use all profiles. Pass explicit comma-separated optional lists to narrow the grid or `--sweep-design full` to evaluate every joint interaction.
@@ -678,47 +683,51 @@ For example, the broad sweep's paired outcomes `b = 27` and `c = 47` give an exa
 
 ## Targeted research-question drivers
 
-[`background/open_research_questions.md`](./background/open_research_questions.md) lists six open questions. The completed broad origin sweep and its summary address question 4 (the origin-order comparison); the remaining questions need targeted experiments. [`targeted_drivers/`](./targeted_drivers) contains the broad origin sweep ([`ta_origin_sweep.py`](./targeted_drivers/ta_origin_sweep.py)) and five direct-engine drivers that reuse the public model classes and shared helpers in [`targeted_drivers/common.py`](./targeted_drivers/common.py). They do not spawn CLI subprocesses: each worker builds a deterministic `Experiment`/`SimulationEngine`/`World` from a neutral `caspari-watson` baseline plus explicit overrides, and reports compact per-run CSV rows plus an overall/grouped Markdown summary. All drivers accept `--seeds` (default 2), `--days` (600), `--workers` (1), `--limit` (debug prefix of scheduled runs), `--output` and `--summary`; default files are `<driver>_results.csv` and `<driver>_results_summary.md`. All targeted drivers print a flushed startup line and per-job progress as work completes. They parallelize with `--workers` defaulting to `min(16, CPU count)`; pass `--workers 1` for serial execution. The Q1 driver also defaults to `--days 1800` because its post-fixation runs are longer.
+[`background/open_research_questions.md`](./background/open_research_questions.md) lists six open questions. The broad origin sweep addresses question 4 (the origin-order comparison); the five direct-engine drivers address Q1, Q2, Q3, Q5 and Q6. [`targeted_drivers/`](./targeted_drivers) contains the broad origin sweep (`[4] ta_origin_sweep.py`), its summary regenerator (`[4] ta_origin_sweep_summary.py`), the five direct-engine drivers (`[1]`–`[3]`, `[5]`, `[6]`), shared helpers in [`common.py`](./targeted_drivers/common.py), and the generated `_results.csv`, `_results_summary.md` and `_analysis.md` artifacts for each question. The direct-engine drivers do not spawn CLI subprocesses: each worker builds a deterministic `Experiment`/`SimulationEngine`/`World` from a neutral `caspari-watson` baseline plus explicit overrides, and reports compact per-run CSV rows plus a question-focused Markdown summary; the Q4 sweep instead runs each job through the public `simbiosis.py` CLI. All six drivers accept `--seeds` (default 2), `--workers` (default `min(16, CPU count)`), `--limit` (debug prefix of scheduled runs), `--output` and `--summary`; `--days` defaults to 600 for the direct-engine drivers, 1,800 for Q1 and 1,600 for Q4. Default output files use the driver's numeric-prefixed stem, for example `[1] ci_strength_evolution_results.csv` and `[1] ci_strength_evolution_results_summary.md`. All targeted drivers print a flushed startup line and per-job progress as work completes; pass `--workers 1` for serial execution. Because the script filenames contain spaces and brackets, invoke them by quoted path rather than `python -m`.
 
-| Driver | Research question | Main axes and readouts |
-| --- | --- | --- |
-| [`ci_strength_evolution.py`](./targeted_drivers/ci_strength_evolution.py) | Q1: can CI strength arise and evolve by indirect selection? | Initial CI kill rate, mutation rate, initial prevalence, `ci_strength_cost`, migration, clutch cap and post-fixation observation window. Defaults favor fixation and a long post-fixation window; readouts include early/late quantiles, carrier-weighted means, changes from fixation day, direction of post-fixation change, final effective CI, fixation and loss/recruitment events. |
-| [`multi_system_repertoire.py`](./targeted_drivers/multi_system_repertoire.py) | Q2: how do multiple distinct TA systems originate and persist? | Repertoire size (`toxin_pairs`), module copy number, mutation, duplication, deletion, same-Type recombination, CI/antitoxin loss, metabolic cost and optional cin modules. Readouts focus on per-host intact module counts, distinct intact systems, multi-system host fraction, module-state counts and repertoire event counts. |
-| [`strain_replacement.py`](./targeted_drivers/strain_replacement.py) | Q3: can a novel CI strain emerge and replace a resident strain? | Resident and invader CI kill rates, invader introduction fraction and day, resident prevalence, migration, invader cost/fecundity/transmission and seed. The default grid crosses two levels of each of these axes (512 parameter combinations × 2 seeds) and runs on up to 16 worker processes. Seeds an invader `StrainSeed` into uninfected hosts and classifies descendant lineages by introduction root; reports invader/resident final frequencies, time to 50%/95%, fixation, resident extinction and co-infection. |
-| [`population_structure.py`](./targeted_drivers/population_structure.py) | Q5: how do CI perturbations and population structure affect persistence? | CI kill/rescue/model, CI loss, metabolic and CI-strength costs, fecundity, survival, migration, elevation traversal probability, bottlenecks, initial prevalence and host antidotes. Uses opt-in spatial diagnostics; summarizes census/capacity, occupied and infected cells, cell prevalence, daily eggs/births/deaths/culling/bottleneck losses and local relatedness. |
-| [`horizontal_transfer.py`](./targeted_drivers/horizontal_transfer.py) | Q6: how important are horizontal TA transfer and host-genome antidote capture? | `lgt_rate`, independent host-antidote capture and strain-module transfer rates, horizontal transmission, host antidotes, migration and prevalence. Starts infected hosts with two co-infecting strains so LGT is active; reports separate capture/transfer event counts, host-antidote carrier fraction, allele richness, co-infection, relatedness and spatial/population outcomes. |
+The table below gives each driver's detailed default experimental design and the reasoning behind it. Default simulation counts are for one invocation with no `--limit`: one scheduled job is one independent simulation, so the count is `parameter combinations × seeds` (and, for Q4, also `× 2 hypotheses`). Defaults can be expanded by adding comma-separated axis values, more `--seeds`, or fewer/more days; the code's CLI parser is the definitive list of available axes.
+
+| Driver | Research question | Default simulations | Why this design and number | Readouts and why they answer the question |
+| --- | --- | --- | --- | --- |
+| [`[1] ci_strength_evolution.py`](<./targeted_drivers/[1] ci_strength_evolution.py>) | Q1: can CI strength arise and evolve by indirect selection? | **36 simulations** = 18 conditions × 2 seeds.<br>Initial kill 0.6/0.9 × mutation 0/0.001/0.01 × CI-strength cost 0/0.2/0.5; fixed initial prevalence 0.75, migration 1.0, no clutch cap (`max_clutches=0`). 12×12 world, capacity 16; 1,800-day maximum with a 600-day post-fixation window. | A focused grid that creates conditions where CI strength *can* change: two high starting kill rates, mutation-off and two mutation-enabled levels, and three direct CI-strength costs including zero (so indirect selection can favor stronger or weaker CI). High prevalence, full mixing and uncapped clutches promote fixation; the 600-day post-fixation window and long horizon provide time for selection/decay after fixation, while the small 12×12 world keeps 36 long runs tractable. Two seeds measure stochastic trajectory variation without dominating the runtime. | **Early/late and initial/final carrier-weighted CI kill (P50 and mean), changes, and post-fixation at-fixation/final values plus slopes per 100 days; direction of post-fixation change; final effective CI; fixation/eradication and CI-loss events.** These separate change during spread from post-fixation decay or cycling. Mutation-off runs are the baseline for whether mutation is required; the cost gradient tests direct versus indirect selection; comparing baseline `ci_kill_rate` with effective CI distinguishes trait change from expression/context effects; post-fixation observations directly test whether selection stops at fixation. |
+| [`[2] multi_system_repertoire.py`](<./targeted_drivers/[2] multi_system_repertoire.py>) | Q2: how do multiple distinct TA systems originate and persist? | **192 simulations** = 96 conditions × 2 seeds.<br>Starting toxin-antitoxin pairs 1/2/3 × module copies 1/2 × mutation 0/0.001 × duplication 0/0.001 × same-Type recombination 0/0.001 × metabolic cost 0/0.02. One founder strain, 25% initial prevalence, 600 days, 12×12 world, capacity 16. CI loss, antitoxin loss, deletion and `cin_modules` stay at zero in the default design. | Fully crosses three ways a host can start with multiple systems (1–3 distinct pairs) and two copy-number levels with the three processes that can generate/maintain new systems (mutation, duplication, recombination) and a cost/no-cost comparison. The zero levels serve as neutral/mutation-off controls, while the 2-seed replication and 96-condition grid are large enough to separate starting multiplicity from ongoing generation yet modest enough to run quickly. Defaults isolate origination/retention; optional CLI axes add deletion, CI-loss, antitoxin-loss and `cin` stresses when turnover is the target. | **Per-host distinct intact systems, intact modules and multi-system host fraction versus raw modules per strain/copy number; registered intact/rescue-only/orphan-toxin/pseudogene modules; distinct toxin variants; duplication/recombination/deletion/antitoxin-loss/CI-loss event counts; prevalence, fixation and eradication.** Counting *distinct intact systems per host* directly tests the observed 2–3-system state rather than mistaking tandem copies for diversity. Starting-pair and copy-number comparisons show whether multiplicity is inherited/amplified; mutation/recombination/duplication event rates show whether novelty arises without selection; pseudogene/loss counts and the cost axis measure persistence or erosion; the multi-system-host fraction directly answers whether systems coexist in one genome. |
+| [`[3] strain_replacement.py`](<./targeted_drivers/[3] strain_replacement.py>) | Q3: can a novel CI strain emerge and replace a resident strain? | **1,024 simulations** = 512 conditions × 2 seeds.<br>Resident kill 0.4/0.9 × invader kill 0.4/0.95 × resident prevalence 0.05/0.3 × invader fraction 0.02/0.1 × introduction day 0/100 × migration 0.2/1.0 × invader cost 0/0.05 × invader fecundity 0.95/1.0 × invader transmission 0.95/0.99. 600 days, 12×12 world, capacity 16; the invader is seeded into uninfected hosts of both sexes and runs continue after fixation toward the day limit to observe late competition. | A full two-level factorial across nine axes—512 combinations—tests main effects and interactions of CI strength, rarity, introduction timing, resident background, dispersal, metabolic cost, fecundity and transmission without relying on a single one-at-a-time path. A two-level design keeps the complete interaction grid to 1,024 simulations, which is broad enough to find replacement/coexistence boundaries and feasible on up to 16 worker processes. Including weak and strong invader/resident CI and sub-optimal invader traits avoids baking in takeover; two seeds account for stochastic invasion. Seeding into uninfected hosts makes the invader a distinct introduction root, and post-fixation continuation distinguishes failed control from delayed replacement. | **Descendant-root-classified invader and resident final frequencies/carriers; successful introduction, establishment, time to 50% and 95%, invader fixation, resident extinction, full replacement (both), coexistence, final co-infection, final prevalence, and mutually exclusive competition outcomes.** Tracking descendants by introduction root tests whether the novel specificity itself spreads rather than merely whether a strain-like genotype persists. Time-to-50%/95% and resident extinction measure sweep speed and completeness; final frequencies and coexistence distinguish replacement from incomplete suppression; the axis breakdowns identify which combinations of CI advantage, introduction timing/fraction, resident prevalence, migration and invader costs permit takeover; co-infection measures whether the two systems can coexist within hosts along the way. |
+| [`[4] ta_origin_sweep.py`](<./targeted_drivers/[4] ta_origin_sweep.py>) | Q4: how do TA systems assemble from solo genes, and under what conditions do the two origin orders spread? | **54,432 simulations** = 13,608 parameter combinations × 2 paired seeds × 2 hypotheses (toxin-first and antitoxin-first).<br>The core factorial has 972 combinations: benefits 0.05/0.15/0.45 × costs 0/0.05/0.10 × mutation 0/0.001/0.01 × recruitment 0.005/0.02/0.05 × migration 0.15/0.5/1.0 × elevation traversal 0.25/0.5 × initial prevalence 0.05/0.25. The seven optional CI axes (CI loss, antitoxin loss, LGT, recombination, CI model, toxin activity, hypomorph rate) add 13 one-at-a-time profiles around the baseline, giving 14 × 972 = 13,608 combinations. Uses the `ta-origin` preset (18×18 world, capacity 32), 1,600-day horizon, one simulation per job. | Fully crosses the demographic, ecological and benefit axes (972 combinations) because those conditions determine whether a solo gene can survive long enough to recruit its partner. Crossing all seven optional CI axes jointly would produce 1,417,176 combinations (5,668,704 simulations including seeds and hypotheses), which is deliberately avoided; the automatic `one-at-a-time` design screens each optional axis against the baseline while preserving the full core factorial. Two paired seeds and both origin hypotheses are run with the same seed and terrain in each pair, giving 54,432 manageable simulations for desktop or cluster parallelism, controlling environmental noise while testing stochastic robustness of recruitment and spread. | **Overall and per-axis fixation/fixation-rate with 95% Wilson intervals, exact/near fixation, eradication, day-limit stops, recruitment, mean fixation day, final prevalence, complete-complex frequency, functional-CI frequency and migration distance; paired wins/ties/McNemar p-values; matched-baseline optional-axis breakdowns.** Recruitment and complete-complex frequency test the chicken-and-egg transition from a solo gene to an assembled TA pair; functional-CI frequency separates intact rescue from pseudogenized complexes; benefit, cost, recruitment, mutation, migration, elevation and prevalence gradients show which conditions let a solo lineage and then a complex spread to fixation. Pairing both hypotheses on identical terrain/seeds removes map/demographic confounding, while paired discordance and McNemar tests answer the origin-order comparison. |
+| [`[5] population_structure.py`](<./targeted_drivers/[5] population_structure.py>) | Q5: how do CI perturbations and population structure affect persistence? | **96 simulations** = 48 conditions × 2 seeds.<br>CI kill 0.3/0.7/0.95 × CI model `ta`/`2x1` × metabolic cost 0/0.05 × migration 0.15/1.0 × host-antidote rate 0/0.2. Fixed CI rescue 1.0, CI loss 0, CI-strength cost 0, fecundity/survival 1.0, elevation traversal 0.25, no bottleneck, initial prevalence 0.25. 600 days, 10×10 world, capacity 12, full spatial diagnostics enabled. | A full five-axis factorial of the CI perturbations most likely to change abundance and spatial occupancy: weak/moderate/strong kill, both CI architectures, cost, low/high dispersal and no/20% host antidotes. A smaller 10×10 × 12 world and 96 runs keep daily spatial-history and cell-state tracking feasible while still crossing all main effects and interactions. It uses one strain intentionally: this driver asks about population structure, persistence, fecundity/reproduction and local extinction, whereas multi-strain replacement is addressed by Q3. | **Fixation, eradication and day-limit rates; final and time-averaged census/carrying-capacity; occupied/empty/infected cell fractions; minimum occupied cells and census; mean/max infected cells and cell prevalence; total eggs/births/natural deaths/culling/bottleneck losses; effective female population size; local relatedness; migration distance.** Population/capacity and reproduction/death totals measure whether CI infections reduce abundance or fill capacity; occupied/empty/infected cell metrics plus minimum occupancy detect regional wipe-outs and range contraction; effective female population size and local relatedness capture genetic/spatial structure; migration distance and the kill/model/cost/migration/antidote breakdowns show which CI perturbations alter persistence and spatial population structure. |
+| [`[6] horizontal_transfer.py`](<./targeted_drivers/[6] horizontal_transfer.py>) | Q6: how important are horizontal TA transfer and host-genome antidote capture? | **24 simulations** = 12 conditions × 2 seeds.<br>`lgt_rate` 0/0.001/0.01 × host-antidote seeding rate 0/0.1 × migration 0.5/1.0; initial prevalence 0.25, horizontal transmission 0, and capture/transfer rates left at `-1` so both default to `lgt_rate`. Every infected host starts with two co-infecting founder strains. 600 days, 10×10 world, capacity 12, full spatial diagnostics enabled. | A compact three-level LGT dose–response—zero control, moderate 0.001 and strong 0.01—crossed with 0/10% pre-existing host antidotes and 0.5/1.0 migration. Co-infection is seeded everywhere so the LGT pathway is active from the start rather than waiting for co-infection to arise. The 12-condition × 2-seed default keeps 24 spatially instrumented runs fast and interpretable; `-1` lets one rate scale both host capture and strain-module transfer for a combined screen, while explicit `--capture-rates` and `--transfer-rates` (and `--horizontal-transfer-rates`) let later runs isolate the mechanisms. | **Host-antidote capture events, strain-module transfer events, total LGT events and horizontal transmission events, capture share, host-antidote carrier fraction, multi-antidote host fraction and allele richness, co-infection; final CI kill P50/effective CI P50, prevalence/fixation/eradication, population/capacity, occupied/infected cells, cell prevalence, births/deaths/culling, relatedness and migration distance.** Separate capture and transfer counters distinguish host-genome recruitment of antidotes from movement of intact modules between strains. Antidote carrier/multi-antidote/allele metrics track spread and diversification of host capture; co-infection measures opportunity for transfer; final CI kill/effective CI and population/spatial outcomes directly test whether horizontal transfer changes CI strength and population structure, while the zero/moderate/strong LGT and migration breakdowns show dose and spatial dependence. |
 
 Run them from the repository root, for example:
 
-```bash
+```powershell
 # Q1: CI-strength evolution
-python -m targeted_drivers.ci_strength_evolution --workers 8
+python "targeted_drivers/[1] ci_strength_evolution.py"
 
 # Q2: multi-system repertoire persistence
-python -m targeted_drivers.multi_system_repertoire --workers 8
+python "targeted_drivers/[2] multi_system_repertoire.py"
 
 # Q3: resident/invader strain replacement
-python -m targeted_drivers.strain_replacement --workers 8
+python "targeted_drivers/[3] strain_replacement.py"
 
 # Q5: CI perturbations and spatial/population structure
-python -m targeted_drivers.population_structure --workers 8
+python "targeted_drivers/[5] population_structure.py"
 
 # Q6: horizontal transfer and host antidote capture
-python -m targeted_drivers.horizontal_transfer --workers 8
+python "targeted_drivers/[6] horizontal_transfer.py"
 
 # Quick one-run smoke test for any driver
-python -m targeted_drivers.ci_strength_evolution --limit 1 --seeds 1 --days 20 --width 6 --height 6 --capacity 6 --output results/smoke.csv
+python "targeted_drivers/[1] ci_strength_evolution.py" --limit 1 --seeds 1 --days 20 --width 6 --height 6 --capacity 6 --output results/smoke.csv
 ```
 
-The default grids are intentionally modest but still expandable through comma-separated CLI axes (for example `--initial-kill-rates 0.2,0.5,0.8` or `--toxin-pairs 1,2,3,4`). Each driver writes a question-focused Markdown report: a headline table tied to the open question, comparisons across its relevant multi-valued axes, and a complete numeric metric means appendix. The summaries specifically highlight:
+These grids are starting points, not fixed study sizes: adding comma-separated axis values (for example `--initial-kill-rates 0.2,0.5,0.8` or `--toxin-pairs 1,2,3,4`), increasing `--seeds`, changing `--days`/`--width`/`--height`/`--capacity`, or using the optional turnover/transfer axes expands the corresponding run set. Each driver writes a question-focused Markdown report: a headline table tied to the open question, comparisons across its relevant multi-valued axes, and a complete numeric metric means appendix. The summaries specifically highlight:
 
 - **Q1:** early/late and initial/final CI-strength changes, post-fixation mean/median changes and slopes, direction of change, fixation outcomes, mutation-off controls and direct CI-strength costs. The default Q1 grid uses high initial prevalence, full migration, no clutch cap, strong direct costs and a 600-day post-fixation window so selection can act after fixation; lower-prevalence or shorter runs can still be requested explicitly.
 - **Q2:** per-host intact module and distinct-system counts versus raw module copies, multi-system host fractions, repertoire states and rearrangement/loss events.
 - **Q3:** invader establishment, 50%/95% takeover timing, resident extinction, coexistence and mutually exclusive final competition outcomes.
+- **Q4:** paired toxin-first versus antitoxin-first fixation rates with Wilson intervals, paired wins/ties and McNemar p-values, recruitment, complete-complex versus functional-CI frequencies, and matched-baseline optional-axis breakdowns.
 - **Q5:** fixation/eradication, census relative to carrying capacity, occupied/empty/infected cell fractions, minimum occupancy, reproduction/death/culling totals and relatedness.
 - **Q6:** separate host-antidote capture and strain-module transfer activity, antidote spread and co-infection, final CI strength, and population/spatial consequences.
 
-Use the CSV for custom per-condition statistics, paired comparisons or plotting. The broad sweep's [`ta_origin_sweep_summary.py`](./ta_origin_sweep_summary.py) separately regenerates [`ta_origin_sweep_results_summary.md`](./ta_origin_sweep_results_summary.md) from an existing sweep CSV for question 4.
+Use the CSV for custom per-condition statistics, paired comparisons or plotting. The broad sweep's [`ta_origin_sweep_summary.py`](<./targeted_drivers/[4] ta_origin_sweep_summary.py>) separately regenerates [`[4] ta_origin_sweep_results_summary.md`](<./targeted_drivers/[4] ta_origin_sweep_results_summary.md>) from an existing sweep CSV for question 4. Precomputed outputs for the targeted questions are stored alongside the drivers with numeric-prefixed filenames (a results CSV, Markdown summary and analysis report per question).
 
 ## JSON and trend output
 
@@ -727,7 +736,7 @@ Each run writes `experiment_<timestamp>_<index>.json` (unless `--no-save`) conta
 - **Configuration:** `preset`, `scenarioParameters` (all resolved scalar and grid options in camelCase), `infectedMalesAtStart`, `infectedFemalesAtStart`, core ratio fields (`ciKillRate`, `ciRescueRate`, `relativeFecundity`, `maternalTransmissionRate`, `maternalLeakage`, `relativeSurvival`, `incompatibleHatchRate`), and Turelli analytical predictions (`predictedThreshold`, `predictedEquilibrium`).
 - **Run outcome:** `simulationLength`, `stopReason`, `fixationReachedDay`, `finalPopulationSize`, `meanMigrationDistance` (mean lifetime net Euclidean displacement in cell units, or `null` for well-mixed runs), `migrationDistanceObservations` (number of mosquitoes included), `strainSummary` (with final carriers and frequency per strain), `taOrigin`, `taOriginEffect`, `recruitmentEvents`, `recruitmentDay`, `secondaryContactDay`.
 - **Time series:** `infectionRatio`, `maleInfectionRatio`, `femaleInfectionRatio`, `reproductiveSuccessOverTime`, `averageRelativeFecundityOverTime`, `averageMaternalTransmissionOverTime`, `averageCiKillRateOverTime`, `averageEffectiveCiKillRateOverTime` (realized context-free CI strength including per-module activity, copy-number saturation and hypomorphs), `averageCiRescueRateOverTime`, `averageRelativeSurvivalOverTime`, `strainFrequencyOverTime`, `coinfectionFrequencyOverTime`, `hostAntidoteFrequencyOverTime`, `localRelatednessOverTime` and `repertoireOverTime` (mean modules per strain, mean copies per strain, distinct toxin/antitoxin variants, mean density and mean toxin activity).
-- **Diagnostics:** `strainMetadata` (including `strainId`, `parentStrainId`, `origin`, primary `toxin`/`antitoxin`, `additionalToxinPairs`, `toxinPairs`, full per-module `modules` with `type`, `mechanism` and `activity`, `totalCopies`, `taPhase`, `taOriginHypothesis`, `bindingAffinity`, states, density, autophagy sensitivity, toxin localisation/activity and all quantitative traits), `localRelatedness` (mean), `effectiveFemalePopulationSize` (harmonic mean adult female census), event counters (`ciLossEvents`, `lgtEvents`, `hostAntidoteCaptureEvents`, `strainModuleTransferEvents`, `horizontalTransferEvents`, `bottleneckEvents`, `repertoireEvents` including `excision` and `hypomorph`), `introductionEvents` (from `StrainSeed`), `cifLossOrder` (cifB-first vs cifA-first losses), `cifRepertoireSummary` (intact, rescue-only, orphan-toxin and pseudogene module counts, mean module activity and final functional-CI frequency), `lineageEvents`, `lineageTree`, `strainSummary`, `traitSummary` (includes `effectiveCiKillRate`), `trendSummary`, `crossTypeStats`, `strainCrossTypeStats` and streamed `migrationPatterns`. Full diagnostics also include `evolutionarySeries` (carrier-weighted CI-kill/effective-CI/toxin-activity/cost quantiles, per-host module and intact-system counts, distinct systems, multi-system host fraction, host-antidote allele richness and multi-antidote fraction). When `--spatial-diagnostics` is on, `spatialDiagnostics` is true and `spatialHistory` plus `finalCellState` are populated; otherwise they are empty and the fields remain present. Origin-study records also report `functionalCiFinalFrequency` alongside `completeFinalFrequency`.
+- **Diagnostics:** `strainMetadata` (including `strainId`, `parentStrainId`, `origin`, primary `toxin`/`antitoxin`, `additionalToxinPairs`, `toxinPairs`, full per-module `modules` with `type`, `mechanism` and `activity`, `totalCopies`, `taPhase`, `taOriginHypothesis`, `bindingAffinity`, states, density, autophagy sensitivity, toxin localisation/activity and all quantitative traits), `localRelatedness` (mean), `effectiveFemalePopulationSize` (harmonic mean adult female census), event counters (`ciLossEvents`, `lgtEvents`, `hostAntidoteCaptureEvents`, `strainModuleTransferEvents`, `horizontalTransferEvents`, `bottleneckEvents`, `repertoireEvents` including `excision` and `hypomorph`), `introductionEvents` (from `StrainSeed`), `cifLossOrder` (cifB-first vs cifA-first losses), `cifRepertoireSummary` (intact, rescue-only, orphan-toxin and pseudogene module counts, mean module activity and final functional-CI frequency), `lineageEvents`, `lineageTree`, `strainSummary`, `traitSummary` (includes `effectiveCiKillRate`), `trendSummary`, `crossTypeStats`, `strainCrossTypeStats` and streamed `migrationPatterns`. Full diagnostics also include `evolutionarySeries` (carrier-weighted CI-kill/effective-CI/toxin-activity/cost quantiles, `ciKillRateMean` and `effectiveCiKillRateMean`, per-host module and intact-system counts, distinct systems, multi-system host fraction, host-antidote allele richness and multi-antidote fraction). When `--spatial-diagnostics` is on, `spatialDiagnostics` is true and `spatialHistory` plus `finalCellState` are populated; otherwise they are empty and the fields remain present. Origin-study records also report `functionalCiFinalFrequency` alongside `completeFinalFrequency`.
 - **Trend summary:** `trendSummary` reports days recorded, prevalence mean/std/min/max/final, baseline CI-kill mean/std/final, effective CI-kill mean/final and autocorrelation-based oscillation-period estimates for prevalence and CI kill.
 
 `--trend-csv` writes `day` plus `infection_ratio`, `average_ci_kill_rate`, `average_effective_ci_kill_rate`, `average_ci_rescue_rate`, `average_relative_fecundity`, `average_maternal_transmission`, `average_relative_survival`, `coinfection_frequency`, `host_antidote_frequency` and `local_relatedness` for every recorded day. `--trend-svg` writes a dependency-free standard-library SVG line graph of infection, baseline/effective CI kill, CI rescue, relative F and co-infection.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import importlib.util
 import json
 import math
 import os
@@ -12,12 +13,26 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 import simbiosis  # noqa: E402
 from simbiosis_core import helpers as simbiosis_helpers  # noqa: E402
-from targeted_drivers import ta_origin_sweep  # noqa: E402
-import targeted_drivers.ta_origin_sweep_summary as ta_origin_sweep_summary  # noqa: E402
+
+
+def _load_targeted_driver(filename: str):
+    path = ROOT / "targeted_drivers" / filename
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ta_origin_sweep = _load_targeted_driver("[4] ta_origin_sweep.py")
+ta_origin_sweep_summary = _load_targeted_driver(
+    "[4] ta_origin_sweep_summary.py"
+)
 
 
 def test_generate_terrain_uses_perlin_layers_and_target_water_fraction():
@@ -3517,7 +3532,9 @@ def test_targeted_execute_jobs_reports_progress(capsys):
 
 
 def test_q1_post_fixation_metrics_measure_change_from_fixation_day():
-    from targeted_drivers import ci_strength_evolution
+    ci_strength_evolution = _load_targeted_driver(
+        "[1] ci_strength_evolution.py"
+    )
 
     at_fix, final, change, slope = (
         ci_strength_evolution._post_fixation_change(
@@ -3537,7 +3554,7 @@ def test_q1_post_fixation_metrics_measure_change_from_fixation_day():
 
 
 def test_q1_driver_records_post_fixation_trajectory_metrics():
-    from targeted_drivers import ci_strength_evolution as q1
+    q1 = _load_targeted_driver("[1] ci_strength_evolution.py")
 
     job = {
         "combo_id": 0,
@@ -3670,6 +3687,15 @@ def test_evolutionary_and_spatial_diagnostics_are_opt_in_and_exported(tmp_path):
     assert data["evolutionarySeries"]["ciKillRateP50"]
 
 
+_DRIVER_PREFIXES = {
+    "ci_strength_evolution": 1,
+    "multi_system_repertoire": 2,
+    "strain_replacement": 3,
+    "population_structure": 5,
+    "horizontal_transfer": 6,
+}
+
+
 @pytest.mark.parametrize(
     "module_name,expected_summary_sections",
     [
@@ -3722,9 +3748,8 @@ def test_evolutionary_and_spatial_diagnostics_are_opt_in_and_exported(tmp_path):
     ],
 )
 def test_targeted_driver_smoke(module_name, expected_summary_sections, tmp_path):
-    import importlib
-
-    module = importlib.import_module(f"targeted_drivers.{module_name}")
+    filename = f"[{_DRIVER_PREFIXES[module_name]}] {module_name}.py"
+    module = _load_targeted_driver(filename)
     csv_path = tmp_path / f"{module_name}.csv"
     md_path = tmp_path / f"{module_name}.md"
     rc = module.main(
